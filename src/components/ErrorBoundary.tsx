@@ -1,5 +1,6 @@
 import React, { ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw, Home } from 'lucide-react';
+import { safeRemoveItem } from '../utils/safeStorage';
 
 interface Props {
   children: ReactNode;
@@ -27,6 +28,9 @@ export class ErrorBoundary extends React.Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Uncaught error caught by ErrorBoundary:', error, errorInfo);
+    try {
+      document.getElementById('root')?.setAttribute('data-mounted', 'true');
+    } catch {}
     this.setState({ errorInfo });
   }
 
@@ -36,8 +40,8 @@ export class ErrorBoundary extends React.Component<Props, State> {
 
   private handleResetCache = () => {
     try {
-      localStorage.removeItem('hss_auth_session');
-      localStorage.removeItem('hss_active_sync_email');
+      safeRemoveItem('hss_auth_session');
+      safeRemoveItem('hss_active_sync_email');
     } catch (e) {
       console.warn('Cache clear note:', e);
     }

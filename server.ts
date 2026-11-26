@@ -6,7 +6,6 @@ import path from "path";
 import fs from "fs";
 import { initializeApp, getApps } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
-import { getFirestore } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import { getAuth } from "firebase-admin/auth";
 import { createServer as createViteServer } from "vite";
@@ -46,7 +45,7 @@ async function startServer() {
   // In-memory rate limiting map: schoolCode -> array of timestamps
   const rateLimitMap = new Map<string, number[]>();
 
-  // Lazy initialize Firebase Admin
+  // Lazy initialize Firebase Admin (no Firestore Admin reads — client handles Firestore with Rules)
   function getAdminServices() {
     try {
       if (!getApps().length) {
@@ -55,13 +54,8 @@ async function startServer() {
           projectId: firebaseProjectId
         });
       }
-      const fsDb =
-        firestoreDatabaseId && firestoreDatabaseId !== "(default)"
-          ? getFirestore(getApps()[0], firestoreDatabaseId)
-          : getFirestore(getApps()[0]);
       return {
         db: getDatabase(),
-        firestore: fsDb,
         messaging: getMessaging(),
         auth: getAuth()
       };
@@ -132,7 +126,7 @@ async function startServer() {
   // Teacher Registration Email Notification Endpoint
   app.post("/api/send-teacher-registration-email", async (req, res) => {
     try {
-      const { teacherName, teacherEmail, teacherId, schoolCode, schoolName, registrationTime } = req.body;
+      const { teacherName, teacherEmail, teacherId, schoolCode, schoolName, registrationTime, adminEmail: requestedAdminEmail } = req.body;
       const cleanTeacherEmail = (teacherEmail || '').trim().toLowerCase();
       const cleanSchoolCode = (schoolCode || 'SSHSS@111213').trim().toUpperCase();
       const cleanTeacherName = (teacherName || 'New Teacher').trim();
@@ -155,33 +149,27 @@ async function startServer() {
         });
       }
 
-      // Dynamically resolve School Admin's email address from Firestore first, then RTDB
-      let adminEmail = 'gelwin72@gmail.com';
+      // Resolve School Admin email from client-provided value, env var, or RTDB without invoking restricted Admin Firestore IAM
+      let adminEmail =
+        typeof requestedAdminEmail === 'string' && requestedAdminEmail.includes('@')
+          ? requestedAdminEmail.trim().toLowerCase()
+          : (process.env.SCHOOL_ADMIN_EMAIL || 'gelwin72@gmail.com').trim().toLowerCase();
+
       const adminServices = getAdminServices();
-
-      if (adminServices?.firestore) {
-        try {
-          const fsProfileSnap = await adminServices.firestore.doc(`schools/${cleanSchoolCode}/schoolProfile/info`).get();
-          const fsVal = fsProfileSnap.data();
-          if (fsVal?.schoolEmail && String(fsVal.schoolEmail).includes('@')) {
-            adminEmail = String(fsVal.schoolEmail).trim().toLowerCase();
-          }
-        } catch (e) {
-          console.warn("Could not query Firestore school profile email:", e);
-        }
-      }
-
       if (adminEmail === 'gelwin72@gmail.com' && adminServices && adminServices.db) {
         try {
-          const profileSnap = await adminServices.db.ref(`schools/${cleanSchoolCode}/schoolProfile`).once('value').catch(() => null);
+          const profileSnap = await Promise.race([
+            adminServices.db.ref(`schools/${cleanSchoolCode}/schoolProfile`).once('value'),
+            new Promise<null>(res => setTimeout(() => res(null), 1500))
+          ]).catch(() => null);
           if (profileSnap && profileSnap.exists()) {
             const val = profileSnap.val();
-            if (val && val.schoolEmail && val.schoolEmail.includes('@')) {
-              adminEmail = val.schoolEmail.trim().toLowerCase();
+            if (val && val.schoolEmail && String(val.schoolEmail).includes('@')) {
+              adminEmail = String(val.schoolEmail).trim().toLowerCase();
             }
           }
-        } catch (e) {
-          console.warn("Could not query RTDB school profile email:", e);
+        } catch {
+          // Ignore optional RTDB lookup fallback
         }
       }
 
@@ -313,7 +301,7 @@ School Management System`;
       if (smtpHost && smtpUser && smtpPass) {
         // Generate secure action code password reset link via Firebase Admin SDK
         const actionLink = await admin.auth.generatePasswordResetLink(cleanEmail, {
-          url: "https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-App-/"
+          url: "https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-11/"
         });
 
         const nodemailer = await import("nodemailer");
@@ -327,26 +315,26 @@ School Management System`;
           }
         });
 
-        const logoUrl = "https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-App-/icon.png";
+        const logoUrl = "https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-11/logo.png";
         const emailHtml = `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Reset your HSS All-in-One password</title>
+  <title>Reset your HSS ALL IN ONE password</title>
 </head>
 <body style="margin: 0; padding: 24px; background-color: #0F1115; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width: 560px; margin: 0 auto; background-color: #1A1C23; border: 1px solid #2D3139; border-radius: 20px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
     <tr>
       <td style="padding: 36px 32px; text-align: center;">
-        <img src="${logoUrl}" alt="HSS All-in-One" width="76" height="76" style="border-radius: 18px; display: inline-block; margin-bottom: 20px;" />
+        <img src="${logoUrl}" alt="HSS ALL IN ONE" width="76" height="76" style="border-radius: 18px; display: inline-block; margin-bottom: 20px;" />
         <h1 style="color: #FFFFFF; font-size: 22px; font-weight: 800; margin: 0 0 8px 0; letter-spacing: -0.02em;">Reset your password</h1>
-        <p style="color: #94A3B8; font-size: 13px; font-weight: 500; margin: 0 0 24px 0;">HSS All-in-One • Smart Education App</p>
+        <p style="color: #94A3B8; font-size: 13px; font-weight: 600; margin: 0 0 24px 0;">HSS ALL IN ONE • Smart School Management</p>
         
         <div style="background-color: #0F1115; border: 1px solid #2D3139; border-radius: 14px; padding: 20px; text-align: left; color: #CBD5E1; font-size: 14px; line-height: 1.6; margin-bottom: 28px;">
           <p style="margin: 0 0 12px 0;">Hello,</p>
-          <p style="margin: 0 0 12px 0;">We received a request to reset the password for your HSS All-in-One account.</p>
+          <p style="margin: 0 0 12px 0;">We received a request to reset the password for your <strong>HSS ALL IN ONE</strong> account.</p>
           <p style="margin: 0;">Use the secure password-reset button below to choose a new password. If you did not request this change, you can safely ignore this email.</p>
         </div>
 
@@ -359,7 +347,7 @@ School Management System`;
         </table>
 
         <div style="border-top: 1px solid #2D3139; padding-top: 20px; color: #64748B; font-size: 12px; line-height: 1.5;">
-          <p style="margin: 0 0 4px 0; font-weight: 600; color: #94A3B8;">HSS All-in-One</p>
+          <p style="margin: 0 0 4px 0; font-weight: 700; color: #94A3B8;">HSS ALL IN ONE</p>
           <p style="margin: 0;">Secured with Firebase Authentication. This link is single-use and will expire automatically.</p>
         </div>
       </td>
@@ -370,9 +358,9 @@ School Management System`;
         `;
 
         await transporter.sendMail({
-          from: `"HSS All-in-One" <${process.env.SMTP_FROM || smtpUser}>`,
+          from: `"HSS ALL IN ONE" <${process.env.SMTP_FROM || smtpUser}>`,
           to: cleanEmail,
-          subject: "Reset your HSS All-in-One password",
+          subject: "Reset your HSS ALL IN ONE password",
           html: emailHtml
         });
 
@@ -389,11 +377,12 @@ School Management System`;
         message: "Custom SMTP credentials not configured. Please use client-side Firebase Auth delivery."
       });
     } catch (err: any) {
-      console.warn("Backend password reset error:", err);
-      return res.status(500).json({
-        error: err.message || "Failed to process password reset request",
-        code: err.code || "auth/internal-error",
-        fallbackRequired: true
+      console.warn("Backend password reset fallback:", err?.message || err);
+      return res.json({
+        success: false,
+        code: err.code || "auth/fallback-to-client",
+        fallbackRequired: true,
+        message: "Using client-side Firebase Authentication reset link delivery."
       });
     }
   });
@@ -415,7 +404,7 @@ School Management System`;
         body,
         category = "notices",
         targetAudience = "All",
-        url = "/HSS-ALL-IN-ONE-App-/",
+        url = "/HSS-ALL-IN-ONE-11/",
         targetUid,
         imageUrl,
         iconUrl
@@ -486,7 +475,7 @@ School Management System`;
               timestamp: String(Date.now())
             },
             url: String(url),
-            chrome_web_icon: iconUrl || "https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-App-/icon.png",
+            chrome_web_icon: iconUrl || "https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-11/logo.png",
             chrome_web_image: imageUrl,
             big_picture: imageUrl,
             small_icon: "stock_print_preview"
@@ -530,19 +519,14 @@ School Management System`;
         oneSignalResult = { dispatched: false, error: "OneSignal REST API key not configured in server environment." };
       }
 
-      // 6. FCM MULTICAST DISPATCH (Dual delivery engine across Firestore + RTDB)
+      // 6. FCM MULTICAST DISPATCH (RTDB token lookup, no restricted Admin Firestore reads)
       if (adminServices) {
-        const { db, firestore: fsAdminDb, messaging } = adminServices;
+        const { db, messaging } = adminServices;
         const tokensRef = db.ref(`fcm_tokens/${cleanSchoolCode}`);
-        const [snapshot, fsTokensSnap] = await Promise.all([
-          Promise.race([
-            tokensRef.once('value'),
-            new Promise<null>((res) => setTimeout(() => res(null), 2500))
-          ]).catch(() => null),
-          fsAdminDb
-            ? fsAdminDb.collection(`schools/${cleanSchoolCode}/tokens`).get().catch(() => null)
-            : Promise.resolve(null)
-        ]);
+        const snapshot = await Promise.race([
+          tokensRef.once('value'),
+          new Promise<null>((res) => setTimeout(() => res(null), 2500))
+        ]).catch(() => null);
 
         interface TokenEntry {
           token: string;
@@ -578,12 +562,6 @@ School Management System`;
             tokenId
           });
         };
-
-        if (fsTokensSnap && !fsTokensSnap.empty) {
-          fsTokensSnap.forEach((docSnap) => {
-            considerTokenData(docSnap.data(), docSnap.id, docSnap.id);
-          });
-        }
 
         if (snapshot && snapshot.exists()) {
           const usersObj = snapshot.val();

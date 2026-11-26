@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Download, X, Share, PlusSquare, Smartphone, CheckCircle } from 'lucide-react';
 import appLogo from '../assets/images/app_logo.png';
+import { safeGetItem, safeSetItem } from '../utils/safeStorage';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -30,7 +31,7 @@ export function InstallPromptBanner() {
     }
 
     // 2. Check dismissal cooldown (7 days)
-    const dismissedTime = localStorage.getItem('hss_pwa_dismissed_at');
+    const dismissedTime = safeGetItem('hss_pwa_dismissed_at');
     if (dismissedTime) {
       const elapsed = Date.now() - parseInt(dismissedTime, 10);
       if (elapsed < 7 * 24 * 60 * 60 * 1000) {
@@ -77,7 +78,7 @@ export function InstallPromptBanner() {
   const handleDismiss = () => {
     setIsDismissed(true);
     setShowIOSInstructions(false);
-    localStorage.setItem('hss_pwa_dismissed_at', Date.now().toString());
+    safeSetItem('hss_pwa_dismissed_at', Date.now().toString());
   };
 
   const handleInstallClick = async () => {

@@ -77,7 +77,8 @@ import {
   TeacherActivityItem
 } from '../types';
 import { StorageService, DEFAULT_PERIOD_TIMINGS, TIMETABLE_DAYS, registerStorageMutationListener, parseDateOfBirth } from '../utils/storage';
-import { database, ref, update, onValue, firestore, fsCollection, fsOnSnapshot, handleFirestoreError, OperationType, auth, uploadFileToFirebaseStorage } from '../utils/firebase';
+import { safeRemoveItem } from '../utils/safeStorage';
+import { database, ref, update, onValue, firestore, fsCollection, fsQuery, fsWhere, fsOnSnapshot, handleFirestoreError, OperationType, auth, uploadFileToFirebaseStorage } from '../utils/firebase';
 import { CloudSync } from '../utils/cloudSync';
 import {
   generateSchoolAdminAuditPDF,
@@ -138,7 +139,8 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
     avatar: '👨‍🏫',
     photoUrl: ''
   });
-  const [teacherFilterBirthday, setTeacherFilterBirthday] = useState<'all' | 'upcoming' | 'this-month'>('all');
+  const [teacherFilterBirthday, setTeacherFilterBirthday] = useState<'all' | 'upcoming' | 'this-month' | 'by-month'>('all');
+  const [selectedBirthdayMonth, setSelectedBirthdayMonth] = useState<number | 'all'>(() => new Date().getMonth());
   const [isSavingTeacher, setIsSavingTeacher] = useState(false);
 
   // Real-time Firestore synchronization for Teachers, Classes, and Activity Stream
@@ -420,7 +422,7 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
 
     if (firestore) {
       try {
-        const fsSignupsRef = fsCollection(firestore, `schools/${cleanSchoolCode}/teacherSignups`);
+        const fsSignupsRef = fsQuery(fsCollection(firestore, `schools/${cleanSchoolCode}/teacherSignups`), fsWhere('schoolCode', '==', cleanSchoolCode));
         unsubFsSignups = fsOnSnapshot(fsSignupsRef, (snapshot: any) => {
           if (snapshot) {
             const list: any[] = [];
@@ -494,6 +496,34 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
     };
   }, [activeSchoolCode]);
 
+  // Hydrate and subscribe in real-time to all class-scoped data (students, attendance, exams, marks, reminders)
+  // so all 3 authorized School Admin Gmails see identical live data from any device.
+  React.useEffect(() => {
+    if (!activeSchoolCode) return;
+    const cleanCode = CloudSync.sanitizeSchoolCode(activeSchoolCode);
+    const localClassIds = (StorageService.getClassesList() || [])
+      .filter(c => c && c.id && (CloudSync.sanitizeSchoolCode(c.schoolCode, '') === cleanCode || (!c.schoolCode && cleanCode === 'SSHSS@111213')))
+      .map(c => c.id);
+    const remoteClassIds = (remoteClasses || []).map(c => c?.id).filter(Boolean) as string[];
+    const classIds = Array.from(new Set([...remoteClassIds, ...localClassIds]));
+
+    let active = true;
+    CloudSync.hydrateSchoolWorkspaceForAdmin(cleanCode, classIds)
+      .then(() => {
+        if (active) setMutationCount(c => c + 1);
+      })
+      .catch(() => {});
+
+    const unsubScoped = CloudSync.listenToSchoolClassScopedData(cleanCode, classIds, () => {
+      if (active) setMutationCount(c => c + 1);
+    });
+
+    return () => {
+      active = false;
+      unsubScoped();
+    };
+  }, [activeSchoolCode, remoteClasses]);
+
   // Record audit event on screen mount
   React.useEffect(() => {
     const safeTeachersCount = Array.isArray(teachers) ? teachers.length : 0;
@@ -517,13 +547,32 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
   const handleManualSync = async () => {
     if (auth.currentUser) {
       showToast('Synchronizing with Cloud...');
-      const res = await CloudSync.forceFetchFromCloud(auth.currentUser);
-      if (res.found) {
-        showToast('Synchronized successfully!');
-        triggerRefresh();
-      } else {
-        showToast('Sync complete (no new data found).');
-      }
+      const cleanCode = CloudSync.sanitizeSchoolCode(activeSchoolCode);
+      const classIds = Array.from(
+        new Set([
+          ...(remoteClasses || []).map(c => c?.id).filter(Boolean) as string[],
+          ...(StorageService.getClassesList() || [])
+            .filter(c => c && c.id && CloudSync.sanitizeSchoolCode(c.schoolCode, '') === cleanCode)
+            .map(c => c.id)
+        ])
+      );
+      const [res] = await Promise.all([
+        CloudSync.forceFetchFromCloud(auth.currentUser).catch(() => ({ found: false })),
+        CloudSync.hydrateSchoolWorkspaceForAdmin(cleanCode, classIds).catch(() => {}),
+        CloudSync.fetchRegisteredSchoolCodes()
+          .then(codes => {
+            if (Array.isArray(codes) && codes.length > 0) {
+              setAvailableSchoolCodes(prev =>
+                Array.from(new Set([...prev, ...codes])).sort((a, b) =>
+                  a === 'SSHSS@111213' ? -1 : b === 'SSHSS@111213' ? 1 : a.localeCompare(b)
+                )
+              );
+            }
+          })
+          .catch(() => {})
+      ]);
+      triggerRefresh();
+      showToast(res?.found || classIds.length > 0 ? 'Synchronized successfully!' : 'Sync complete!');
     }
   };
 
@@ -541,6 +590,13 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
       const cleanEmail = String(raw.email || raw.gmail || '').trim().toLowerCase();
       const rawId = String(raw.uid || raw.id || cleanEmail || '').trim();
       if (!rawId) return;
+      if (
+        StorageService.isTeacherDeleted(rawId, cleanEmail) ||
+        (raw.id && StorageService.isTeacherDeleted(String(raw.id), cleanEmail)) ||
+        (raw.uid && StorageService.isTeacherDeleted(String(raw.uid), cleanEmail))
+      ) {
+        return;
+      }
 
       const existingKey = (cleanEmail && emailToMapKey.get(cleanEmail)) || (map.has(rawId) ? rawId : '');
       const targetKey = existingKey || rawId;
@@ -819,11 +875,73 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
     }
   }, [activeTeacherCreatedClasses, selectedClassIdForTeacher]);
 
-  // Load Upcoming Birthdays
+  // Load Upcoming & Full-Year Birthdays for activeSchoolCode teachers
   const upcomingBirthdays = useMemo(() => {
-    const list = StorageService.getUpcomingTeacherBirthdays(activeSchoolCode, 60);
+    const list = StorageService.getUpcomingTeacherBirthdays(teachers, 366);
     return Array.isArray(list) ? list : [];
-  }, [activeSchoolCode, mutationCount, teachers]);
+  }, [teachers]);
+
+  const monthNames = useMemo(
+    () => [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ],
+    []
+  );
+
+  const birthdaysByMonth = useMemo(() => {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth();
+    const currentDay = now.getDate();
+    const grouped: Array<{
+      monthIndex: number;
+      monthName: string;
+      items: Array<{
+        teacher: TeacherAccount;
+        day: number;
+        year: number;
+        formattedDate: string;
+        age: number;
+        isToday: boolean;
+      }>;
+    }> = monthNames.map((monthName, monthIndex) => ({
+      monthIndex,
+      monthName,
+      items: []
+    }));
+
+    (teachers || []).forEach(teacher => {
+      if (!teacher || !teacher.dob) return;
+      const parsed = parseDateOfBirth(teacher.dob);
+      if (!parsed) return;
+      const dObj = new Date(parsed.year, parsed.month, parsed.day);
+      const isToday = parsed.month === currentMonth && parsed.day === currentDay;
+      let age = currentYear - parsed.year;
+      if (parsed.month > currentMonth || (parsed.month === currentMonth && parsed.day > currentDay)) {
+        age--;
+      }
+      grouped[parsed.month]?.items.push({
+        teacher,
+        day: parsed.day,
+        year: parsed.year,
+        formattedDate: dObj.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
+        age: Math.max(0, age),
+        isToday
+      });
+    });
+
+    grouped.forEach(group => {
+      group.items.sort((a, b) => a.day - b.day);
+    });
+
+    return grouped;
+  }, [teachers, monthNames]);
+
+  const thisMonthBirthdays = useMemo(() => {
+    const curMonth = new Date().getMonth();
+    return birthdaysByMonth[curMonth]?.items || [];
+  }, [birthdaysByMonth]);
 
   // Load Broadcasts
   const broadcasts = useMemo(() => {
@@ -1000,12 +1118,22 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
       const currentMonth = new Date().getMonth();
       list = list.filter(t => {
         if (!t.dob) return false;
-        const bMonth = new Date(t.dob).getMonth();
-        return bMonth === currentMonth;
+        const parsed = parseDateOfBirth(t.dob);
+        return parsed ? parsed.month === currentMonth : false;
       });
+    } else if (teacherFilterBirthday === 'by-month') {
+      if (selectedBirthdayMonth !== 'all') {
+        list = list.filter(t => {
+          if (!t.dob) return false;
+          const parsed = parseDateOfBirth(t.dob);
+          return parsed ? parsed.month === selectedBirthdayMonth : false;
+        });
+      } else {
+        list = list.filter(t => Boolean(parseDateOfBirth(t.dob)));
+      }
     }
     return list;
-  }, [teachers, searchQuery, teacherFilterBirthday, upcomingBirthdays]);
+  }, [teachers, searchQuery, teacherFilterBirthday, selectedBirthdayMonth, upcomingBirthdays]);
 
   // Filtered students for School-wise or Teacher-wise view
   const displayedStudents = useMemo(() => {
@@ -1623,6 +1751,37 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
     setShowPermanentConfirmation(false);
   };
 
+  const clearDeletedTeacherLocalClasses = (id: string, uid?: string, email?: string) => {
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const localClasses = StorageService.getClassesList() || [];
+    localClasses.forEach(cls => {
+      if (!cls) return;
+      const clsEmail = (cls.createdByTeacherEmail || '').trim().toLowerCase();
+      const ownsClass =
+        cls.teacherId === id ||
+        cls.teacherUid === id ||
+        cls.createdByTeacherId === id ||
+        (uid && (cls.teacherId === uid || cls.teacherUid === uid || cls.createdByTeacherId === uid)) ||
+        (cleanEmail && clsEmail === cleanEmail);
+      if (ownsClass) {
+        StorageService.deleteClass(cls.id);
+      }
+    });
+    setRemoteClasses(prev =>
+      prev.filter(cls => {
+        if (!cls) return false;
+        const clsEmail = (cls.createdByTeacherEmail || '').trim().toLowerCase();
+        const ownsClass =
+          cls.teacherId === id ||
+          cls.teacherUid === id ||
+          cls.createdByTeacherId === id ||
+          (uid && (cls.teacherId === uid || cls.teacherUid === uid || cls.createdByTeacherId === uid)) ||
+          (cleanEmail && clsEmail === cleanEmail);
+        return !ownsClass;
+      })
+    );
+  };
+
   const handleExecuteTemporaryDelete = async () => {
     if (!deleteModalTeacher) return;
     const { id, name, email, uid } = deleteModalTeacher;
@@ -1631,10 +1790,20 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
 
     StorageService.deleteTeacherAccount(id, false);
     if (uid && uid !== id) StorageService.deleteTeacherAccount(uid, false);
+    clearDeletedTeacherLocalClasses(id, uid, email);
     await CloudSync.deleteTeacherFromSchool(activeSchoolCode, id, email, false, uid).catch(() => {});
 
+    StorageService.addAuditLog({
+      user: admin.email || admin.adminName || 'School Admin',
+      role: 'admin',
+      action: 'TEACHER_TEMPORARY_DELETE',
+      target: `${name} (${email || uid || id})`,
+      details: `Temporarily deleted teacher and wiped classroom data for ${activeSchoolCode}. Re-entry remains permitted.`,
+      status: 'SUCCESS'
+    });
+
     setRemoteTeachers(prev => prev.filter(t => t.id !== id && t.uid !== id && (!uid || (t.id !== uid && t.uid !== uid))));
-    showToast(`Teacher ${name} temporarily removed from School Admin Panel.`);
+    showToast(`Teacher ${name} temporarily removed and classroom data cleared.`);
     triggerRefresh();
   };
 
@@ -1646,10 +1815,20 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
 
     StorageService.deleteTeacherAccount(id, true);
     if (uid && uid !== id) StorageService.deleteTeacherAccount(uid, true);
+    clearDeletedTeacherLocalClasses(id, uid, email);
     await CloudSync.deleteTeacherFromSchool(activeSchoolCode, id, email, true, uid).catch(() => {});
 
+    StorageService.addAuditLog({
+      user: admin.email || admin.adminName || 'School Admin',
+      role: 'admin',
+      action: 'TEACHER_PERMANENT_DELETE',
+      target: `${name} (${email || uid || id})`,
+      details: `Permanently deleted teacher, wiped all classroom data, and blocked re-entry for ${activeSchoolCode}.`,
+      status: 'SUCCESS'
+    });
+
     setRemoteTeachers(prev => prev.filter(t => t.id !== id && t.uid !== id && (!uid || (t.id !== uid && t.uid !== uid))));
-    showToast(`Teacher ${name} permanently deleted.`);
+    showToast(`Teacher ${name} permanently deleted and blocked from ${activeSchoolCode}.`);
     triggerRefresh();
   };
 
@@ -2350,8 +2529,8 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                   />
                 </div>
 
-                {/* Birthday Filter Pills */}
-                <div className="flex items-center gap-2 self-start sm:self-auto overflow-x-auto pb-1 sm:pb-0">
+                {/* Birthday Filter Buttons */}
+                <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
                   <button
                     type="button"
                     onClick={() => setTeacherFilterBirthday('all')}
@@ -2374,7 +2553,7 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                     }`}
                   >
                     <Cake className="w-3.5 h-3.5" />
-                    <span>Upcoming Birthdays ({upcomingBirthdays.length})</span>
+                    <span>All Birthdays ({upcomingBirthdays.length})</span>
                   </button>
 
                   <button
@@ -2387,8 +2566,40 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                     }`}
                   >
                     <Gift className="w-3.5 h-3.5" />
-                    <span>Birthdays This Month</span>
+                    <span>This Month ({thisMonthBirthdays.length})</span>
                   </button>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setTeacherFilterBirthday('by-month')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                        teacherFilterBirthday === 'by-month'
+                          ? 'bg-indigo-600 text-white shadow'
+                          : 'bg-[#0F1115] text-indigo-300 hover:text-white border border-[#2D3139]'
+                      }`}
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>By Month</span>
+                    </button>
+                    {teacherFilterBirthday === 'by-month' && (
+                      <select
+                        aria-label="Filter teacher birthdays by month"
+                        value={selectedBirthdayMonth === 'all' ? 'all' : String(selectedBirthdayMonth)}
+                        onChange={e =>
+                          setSelectedBirthdayMonth(e.target.value === 'all' ? 'all' : Number(e.target.value))
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0F1115] border border-indigo-500/40 text-xs font-bold text-indigo-200 focus:outline-none cursor-pointer"
+                      >
+                        <option value="all">All Months</option>
+                        {monthNames.map((mName, idx) => (
+                          <option key={mName} value={idx}>
+                            {mName} ({birthdaysByMonth[idx]?.items.length || 0})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -2401,7 +2612,120 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                 {realtimeActivities.length > 0 && (
                   <div className="text-slate-400 flex items-center gap-1.5 truncate">
                     <span className="text-purple-400 font-bold shrink-0">Latest Activity:</span>
-                    <span className="text-slate-300 truncate">{realtimeActivities[0].teacherName} - {realtimeActivities[0].details}</span>
+                    <span className="text-slate-300 truncate">{realtimeActivities[0].teacherName} - {realtimeActivities[0].details || realtimeActivities[0].description}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Faculty Birthdays Overview (This Month & Any Month of the Year) */}
+            <div className="bg-[#1A1C23] p-4 sm:p-5 rounded-2xl border border-[#2D3139] space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#2D3139] pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0">
+                    <Cake className="w-4.5 h-4.5" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-black text-white">
+                      Teacher Birthdays • {monthNames[new Date().getMonth()]} & Full Year Calendar
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Showing birthdays for <span className="font-mono text-amber-300">{activeSchoolCode}</span> ({upcomingBirthdays.length} teachers with DOB recorded)
+                    </p>
+                  </div>
+                </div>
+                <span className="self-start sm:self-auto px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-xs font-extrabold text-rose-300">
+                  This Month: {thisMonthBirthdays.length}
+                </span>
+              </div>
+
+              {/* This Month Spotlight */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                  <Gift className="w-3.5 h-3.5 text-purple-400" />
+                  <span>Birthdays in {monthNames[new Date().getMonth()]}</span>
+                </div>
+                {thisMonthBirthdays.length === 0 ? (
+                  <p className="text-xs text-slate-400 bg-[#0F1115] border border-[#2D3139] rounded-xl px-3.5 py-2.5">
+                    No teacher birthdays in {monthNames[new Date().getMonth()]}.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {thisMonthBirthdays.map(item => (
+                      <div
+                        key={`this-month-${item.teacher.id}`}
+                        className="p-3 rounded-xl bg-[#0F1115] border border-rose-500/30 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold text-white truncate">{item.teacher.name}</span>
+                            {item.isToday && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-black animate-pulse">
+                                TODAY
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-rose-300 font-semibold">
+                            {item.formattedDate} {item.age > 0 ? `• Turns ${item.age}` : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSendBirthdayGreeting(item.teacher)}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/30 text-rose-300 text-[11px] font-bold shrink-0 cursor-pointer transition"
+                        >
+                          Wish
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* All Months Schedule */}
+              <div className="space-y-2 pt-2 border-t border-[#2D3139]/70">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                  <CalendarDays className="w-3.5 h-3.5 text-amber-400" />
+                  <span>All Months Faculty Birthday Schedule</span>
+                </div>
+                {birthdaysByMonth.every(g => g.items.length === 0) ? (
+                  <p className="text-xs text-slate-400 bg-[#0F1115] border border-[#2D3139] rounded-xl px-3.5 py-2.5">
+                    No teacher dates of birth recorded yet for {activeSchoolCode}.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {birthdaysByMonth
+                      .filter(g => g.items.length > 0)
+                      .map(group => {
+                        const isCurMonth = group.monthIndex === new Date().getMonth();
+                        return (
+                          <div
+                            key={group.monthName}
+                            className={`p-3 rounded-xl bg-[#0F1115] border space-y-2 ${
+                              isCurMonth ? 'border-purple-500/50' : 'border-[#2D3139]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className={`text-xs font-extrabold ${isCurMonth ? 'text-purple-300' : 'text-amber-300'}`}>
+                                {group.monthName}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400">
+                                {group.items.length} {group.items.length === 1 ? 'teacher' : 'teachers'}
+                              </span>
+                            </div>
+                            <div className="space-y-1.5">
+                              {group.items.map(entry => (
+                                <div key={`${group.monthIndex}-${entry.teacher.id}`} className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-slate-200 font-semibold truncate">{entry.teacher.name}</span>
+                                  <span className="text-rose-300 font-mono shrink-0">
+                                    {String(entry.day).padStart(2, '0')} {group.monthName.slice(0, 3)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </div>
@@ -2411,28 +2735,33 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredTeachers.map(teacher => {
                 const assignedCls = teacher.assignedClass || 'Not Assigned';
-                const dobDisplay = teacher.dob
-                  ? new Date(teacher.dob).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
-                  : 'Not Specified';
+                const parsedDob = parseDateOfBirth(teacher.dob);
+                const dobDisplay = parsedDob
+                  ? new Date(parsedDob.year, parsedDob.month, parsedDob.day).toLocaleDateString('en-IN', {
+                      day: 'numeric',
+                      month: 'short',
+                      year: 'numeric'
+                    })
+                  : (teacher.dob ? teacher.dob : 'Not Specified');
 
-                // Calculate Age & Days until birthday
+                // Calculate Age & Days until birthday safely across DD/MM/YYYY and YYYY-MM-DD
                 let age = 0;
                 let daysToBirthday: number | null = null;
-                if (teacher.dob) {
-                  const birthDate = new Date(teacher.dob);
+                if (parsedDob) {
                   const now = new Date();
-                  age = now.getFullYear() - birthDate.getFullYear();
-                  const m = now.getMonth() - birthDate.getMonth();
-                  if (m < 0 || (m === 0 && now.getDate() < birthDate.getDate())) {
+                  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                  age = now.getFullYear() - parsedDob.year;
+                  const m = now.getMonth() - parsedDob.month;
+                  if (m < 0 || (m === 0 && now.getDate() < parsedDob.day)) {
                     age--;
                   }
 
-                  const thisYearBday = new Date(now.getFullYear(), birthDate.getMonth(), birthDate.getDate());
-                  if (thisYearBday < new Date(now.getFullYear(), now.getMonth(), now.getDate())) {
+                  const thisYearBday = new Date(now.getFullYear(), parsedDob.month, parsedDob.day);
+                  if (thisYearBday.getTime() < todayMidnight.getTime()) {
                     thisYearBday.setFullYear(now.getFullYear() + 1);
                   }
-                  const diffTime = thisYearBday.getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-                  daysToBirthday = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+                  const diffTime = thisYearBday.getTime() - todayMidnight.getTime();
+                  daysToBirthday = Math.round(diffTime / (1000 * 60 * 60 * 24));
                 }
 
                 return (
@@ -4679,8 +5008,8 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                         CloudSync.clearAuditLogsFromSchool(activeSchoolCode).catch(() => {});
                         setAuditLogs([]);
                         try {
-                          localStorage.removeItem('hss_audit_logs_v1');
-                          localStorage.removeItem('hss_teacher_activities_' + activeSchoolCode);
+                          safeRemoveItem('hss_audit_logs_v1');
+                          safeRemoveItem('hss_teacher_activities_' + activeSchoolCode);
                         } catch (e) {}
                         showToast('All login history, user logs, timestamps, roles, and targets cleared successfully!');
                       }
@@ -5973,7 +6302,7 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Removes teacher from active School Admin list now. The teacher account remains valid and will automatically re-appear if the teacher logs in or signs up with the same valid school code in the future.
+                      Immediately signs out this teacher and removes their profile, classes, students, attendance, and exam data from this school. The teacher can later re-enter fresh by signing up or logging in with a valid school code.
                     </p>
                   </button>
 
@@ -5992,7 +6321,7 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Permanently deletes teacher record and revokes school membership. The teacher will be permanently blocked from re-entering this school.
+                      Immediately signs out this teacher, permanently deletes all profile and classroom data, and permanently blocks this Gmail and account from re-entering this school.
                     </p>
                   </button>
                 </div>
@@ -6031,8 +6360,8 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
                     <span>Permanent Deletion Warning</span>
                   </div>
                   <ul className="list-disc list-inside space-y-1 text-[#C5C9D3]">
-                    <li>This will permanently remove all school membership records for <strong>{deleteModalTeacher.name}</strong>.</li>
-                    <li>The teacher will no longer be allowed automatic re-entry to this school.</li>
+                    <li>This will permanently delete all school membership and classroom data for <strong>{deleteModalTeacher.name}</strong>.</li>
+                    <li>This Gmail and account will be permanently blocked from re-entering this school.</li>
                     <li>This action cannot be undone.</li>
                   </ul>
                 </div>

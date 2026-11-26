@@ -1,6 +1,7 @@
 import { getMessaging, getToken, onMessage, Messaging } from 'firebase/messaging';
 import { ref, set, remove, get } from 'firebase/database';
 import { app, database, auth, firestore, fsDoc, fsSetDoc, fsDeleteDoc } from './firebase';
+import { safeGetItem, safeSetItem, safeRemoveItem } from './safeStorage';
 
 export interface NotificationPreferences {
   enabled: boolean;
@@ -112,7 +113,7 @@ export function getAndroidNativeFCMToken(): string | null {
       if (t && t.length > 10) return t;
     } catch (e) {}
   }
-  const cached = localStorage.getItem(TOKEN_STORAGE_KEY);
+  const cached = safeGetItem(TOKEN_STORAGE_KEY);
   if (cached && cached.length > 10) return cached;
   return null;
 }
@@ -122,9 +123,9 @@ if (typeof window !== 'undefined') {
   const registerMedianToken = (token: string) => {
     if (token && typeof token === 'string' && token.length > 10) {
       console.log('[Median.co FCM Bridge] Received native Android FCM token:', token);
-      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      safeSetItem(TOKEN_STORAGE_KEY, token);
       try {
-        const session = JSON.parse(localStorage.getItem('hss_auth_session_v1') || '{}');
+        const session = JSON.parse(safeGetItem('hss_auth_session_v1') || '{}');
         const userUid = session.currentTeacher?.id || session.currentTeacher?.uid || session.currentAdmin?.id || 'guest';
         const schoolCode = session.currentTeacher?.schoolCode || session.currentAdmin?.schoolCode || 'SSHSS@111213';
         const userRole = session.role || 'teacher';
@@ -150,7 +151,7 @@ if (typeof window !== 'undefined') {
 export function getNotificationPreferences(): NotificationPreferences {
   if (typeof window === 'undefined') return DEFAULT_NOTIFICATION_PREFERENCES;
   try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    const raw = safeGetItem(PREFS_STORAGE_KEY);
     if (raw) {
       return { ...DEFAULT_NOTIFICATION_PREFERENCES, ...JSON.parse(raw) };
     }
@@ -168,7 +169,7 @@ export async function saveNotificationPreferences(
   userUid?: string
 ): Promise<void> {
   if (typeof window === 'undefined') return;
-  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  safeSetItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
 
   const uid = userUid || auth?.currentUser?.uid;
   const payload = {
@@ -199,7 +200,7 @@ export async function saveNotificationPreferences(
  */
 export function getCachedFCMToken(): string | null {
   if (typeof window === 'undefined') return null;
-  return localStorage.getItem(TOKEN_STORAGE_KEY) || getAndroidNativeFCMToken();
+  return safeGetItem(TOKEN_STORAGE_KEY) || getAndroidNativeFCMToken();
 }
 
 /**
@@ -219,7 +220,7 @@ export async function requestAndSaveFCMToken(
   if (isRunningInAndroidApp()) {
     const androidToken = getAndroidNativeFCMToken();
     if (androidToken) {
-      localStorage.setItem(TOKEN_STORAGE_KEY, androidToken);
+      safeSetItem(TOKEN_STORAGE_KEY, androidToken);
       if (targetUid !== 'guest') {
         await saveTokenToDatabase(androidToken, targetUid, targetSchool, userRole, 'android');
       }
@@ -285,7 +286,7 @@ export async function requestAndSaveFCMToken(
     }
 
     if (token) {
-      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      safeSetItem(TOKEN_STORAGE_KEY, token);
 
       if (targetUid !== 'guest') {
         await saveTokenToDatabase(token, targetUid, targetSchool, userRole, 'web');
@@ -428,7 +429,7 @@ export async function removeFCMToken(userUid: string, schoolCode: string): Promi
   if (!userUid) return;
   try {
     const cleanSchoolCode = (schoolCode || 'SSHSS@111213').trim().toUpperCase();
-    const cachedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+    const cachedToken = safeGetItem(TOKEN_STORAGE_KEY);
     if (firestore) {
       try {
         await fsDeleteDoc(fsDoc(firestore, 'schools', cleanSchoolCode, 'tokens', userUid));
@@ -445,7 +446,7 @@ export async function removeFCMToken(userUid: string, schoolCode: string): Promi
       await remove(tokenRef).catch(() => {});
       await remove(ref(database, `schools/${cleanSchoolCode}/tokens/${userUid}`)).catch(() => {});
     }
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    safeRemoveItem(TOKEN_STORAGE_KEY);
   } catch (err) {
     console.warn('[FCM] Error removing FCM token on logout:', err);
   }

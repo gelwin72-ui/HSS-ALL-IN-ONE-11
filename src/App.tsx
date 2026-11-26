@@ -10,11 +10,13 @@ import {
   Exam,
   ExamMarksRecord,
   Reminder,
+  PrincipalBroadcast,
   TeacherAccount,
   SchoolAdminAccount,
   AuthRole
 } from './types';
 import { StorageService, DEFAULT_SCHOOL_ADMIN } from './utils/storage';
+import { safeRemoveItem } from './utils/safeStorage';
 import { SplashScreen } from './components/SplashScreen';
 import { Header } from './components/Header';
 import { BottomNav, ScreenTab } from './components/BottomNav';
@@ -48,6 +50,10 @@ import { SettingsScreen } from './screens/SettingsScreen';
 export function App() {
   // Splash screen state
   const [showSplash, setShowSplash] = useState(true);
+
+  useEffect(() => {
+    document.getElementById('root')?.setAttribute('data-mounted', 'true');
+  }, []);
 
   // Authentication State
   const authSession = StorageService.getAuthSession();
@@ -86,6 +92,9 @@ export function App() {
     StorageService.getExamMarksMap(activeClassId)
   );
   const [reminders, setReminders] = useState<Reminder[]>(StorageService.getReminders());
+  const [broadcasts, setBroadcasts] = useState<PrincipalBroadcast[]>(() =>
+    StorageService.getPrincipalBroadcasts(StorageService.getSchoolProfile().schoolCode)
+  );
 
   // Global Modals State
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -111,7 +120,8 @@ export function App() {
       const cid = specificClassId || StorageService.getActiveClassId();
       setActiveClassId(cid);
       setClassesList(StorageService.getClassesList());
-      setSchool(StorageService.getSchoolProfile());
+      const refreshedSchool = StorageService.getSchoolProfile();
+      setSchool(refreshedSchool);
       setClassInfo(StorageService.getClassInfo(cid));
       setTeacher(StorageService.getTeacherInfo());
       setStudents(StorageService.getStudents(cid));
@@ -119,6 +129,7 @@ export function App() {
       setExams(StorageService.getExams(cid));
       setExamMarksMap(StorageService.getExamMarksMap(cid));
       setReminders(StorageService.getReminders());
+      setBroadcasts(StorageService.getPrincipalBroadcasts(refreshedSchool.schoolCode));
     };
     if (typeof queueMicrotask === 'function') {
       queueMicrotask(applyRefresh);
@@ -238,9 +249,13 @@ export function App() {
       const schoolProfile = StorageService.getSchoolProfile();
       const schoolCode = schoolProfile.schoolCode;
       if (schoolCode) {
-        CloudSync.startRealtimeBroadcasts(schoolCode, () => {
+        setBroadcasts(StorageService.getPrincipalBroadcasts(schoolCode));
+        CloudSync.startRealtimeBroadcasts(schoolCode, (mergedList, hasNewOrUpdated) => {
+          setBroadcasts(mergedList);
           setReminders(StorageService.getReminders());
-          showToast('New circular announcements received from School Admin!', 'info');
+          if (hasNewOrUpdated) {
+            showToast('New circular announcement received from School Admin!', 'info');
+          }
         });
       }
     } else {
@@ -249,7 +264,52 @@ export function App() {
     return () => {
       CloudSync.stopRealtimeBroadcasts();
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, school.schoolCode]);
+
+  // Live Teacher Access Revocation Listener (Temporary & Permanent Delete kick-out)
+  useEffect(() => {
+    if (!isAuthenticated || authRole !== 'teacher') return;
+    const session = StorageService.getAuthSession();
+    const activeT = session.currentTeacher;
+    const uid = activeT?.uid || activeT?.id || auth?.currentUser?.uid || '';
+    const email = activeT?.email || activeT?.gmail || auth?.currentUser?.email || '';
+    const schoolCode = activeT?.schoolCode || school.schoolCode;
+    if (!uid || !schoolCode) return;
+
+    const unsubscribe = CloudSync.listenToTeacherAccessRevocation(
+      schoolCode,
+      uid,
+      email,
+      session.loggedInAt,
+      async (mode) => {
+        CloudSync.clearActiveSyncEmail();
+        CloudSync.stopRealtimeSync();
+        StorageService.clearAllData();
+        if (mode === 'permanent') {
+          StorageService.addPermanentlyDeletedTeacherId(uid, email);
+        }
+        StorageService.logout();
+        try {
+          await signOut(auth);
+        } catch {}
+        safeRemoveItem('hss_auth_session_v1');
+        setIsAuthenticated(false);
+        setAuthRole('teacher');
+        setCurrentAdmin(null);
+        refreshAllState();
+        showToast(
+          mode === 'permanent'
+            ? 'Your teacher account has been permanently removed from this school.'
+            : 'Your teacher profile and classroom data were removed by School Admin. You may sign up or log in again with a valid school code.',
+          mode === 'permanent' ? 'error' : 'warning'
+        );
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [isAuthenticated, authRole, school.schoolCode]);
 
   // Switch Active Class Handler
   const handleSwitchClass = (classId: string) => {
@@ -332,20 +392,25 @@ export function App() {
     setAuthRole('admin');
     setIsAuthenticated(true);
 
+    const uid = admin.id || auth?.currentUser?.uid || 'admin';
+    const schoolCode = CloudSync.sanitizeSchoolCode(admin.schoolCode || StorageService.getSchoolProfile().schoolCode);
+
     if (admin.email) {
       CloudSync.setActiveSyncEmail(admin.email);
-      if (auth?.currentUser) {
-        CloudSync.forceFetchFromCloud(auth.currentUser)
-          .then(() => refreshAllState())
-          .catch(() => {});
-      }
+      const classIds = (StorageService.getClassesList() || [])
+        .filter(c => c && c.id && CloudSync.sanitizeSchoolCode(c.schoolCode, '') === schoolCode)
+        .map(c => c.id);
+      Promise.allSettled([
+        auth?.currentUser ? CloudSync.forceFetchFromCloud(auth.currentUser) : Promise.resolve(null),
+        CloudSync.hydrateSchoolWorkspaceForAdmin(schoolCode, classIds)
+      ])
+        .then(() => refreshAllState())
+        .catch(() => {});
       CloudSync.startRealtimeEmailSync(admin.email, () => {
         refreshAllState();
         showToast('Multi-device sync updated across devices.', 'info');
       });
     }
-    const uid = admin.id || auth?.currentUser?.uid || 'admin';
-    const schoolCode = admin.schoolCode || StorageService.getSchoolProfile().schoolCode;
     requestAndSaveFCMToken(uid, schoolCode).catch(() => {});
     setOneSignalUser({
       userId: uid,
@@ -369,7 +434,7 @@ export function App() {
     try {
       await signOut(auth);
       // Clear localStorage session to ensure fresh start
-      localStorage.removeItem('hss_auth_session_v1');
+      safeRemoveItem('hss_auth_session_v1');
     } catch (e) {
       console.warn('Firebase signout error', e);
     }
@@ -391,7 +456,7 @@ export function App() {
     logoutOneSignalUser().catch(() => {});
     try {
       await signOut(auth);
-      localStorage.removeItem('hss_auth_session_v1');
+      safeRemoveItem('hss_auth_session_v1');
     } catch (e) {
       console.warn('Firebase admin signout error:', e);
     }
@@ -486,7 +551,13 @@ export function App() {
     setClassesList(StorageService.getClassesList());
 
     if (schoolCode !== prevSchoolCode) {
-      CloudSync.startRealtimeBroadcasts(schoolCode, () => refreshAllState(activeClassId));
+      CloudSync.startRealtimeBroadcasts(schoolCode, (mergedList, hasNewOrUpdated) => {
+        setBroadcasts(mergedList);
+        setReminders(StorageService.getReminders());
+        if (hasNewOrUpdated) {
+          showToast('New circular announcement received from School Admin!', 'info');
+        }
+      });
     }
 
     // Provision / replicate full school workspace under the active schoolCode (updates /users/{uid}.schoolCode first)
@@ -755,6 +826,7 @@ export function App() {
 
       StorageService.addNewClass(classItem, newStudents);
       CloudSync.saveClassToSchool(schoolCode, classItem, newStudents).catch(() => {});
+      CloudSync.scheduleAutoSync(true);
       CloudSync.recordTeacherActivity(schoolCode, {
         teacherId: currentTeacher?.id || 'teacher',
         teacherName: currentTeacher?.name || 'Teacher',
@@ -790,6 +862,7 @@ export function App() {
       };
 
       CloudSync.saveClassToSchool(schoolCode, updatedClassItem, newStudents).catch(() => {});
+      CloudSync.scheduleAutoSync(true);
       CloudSync.recordTeacherActivity(schoolCode, {
         teacherId: currentTeacher?.id || 'teacher',
         teacherName: currentTeacher?.name || 'Teacher',
@@ -821,6 +894,7 @@ export function App() {
 
     StorageService.deleteClass(classId);
     CloudSync.deleteClassFromSchool(schoolCode, classId).catch(() => {});
+    CloudSync.scheduleAutoSync(true);
     CloudSync.recordTeacherActivity(schoolCode, {
       teacherId: currentTeacher?.id || 'teacher',
       teacherName: currentTeacher?.name || 'Teacher',
@@ -1135,6 +1209,7 @@ export function App() {
             exams={exams}
             examMarksMap={examMarksMap}
             reminders={reminders}
+            broadcasts={broadcasts}
             onNavigate={setActiveTab}
             onOpenReminders={() => setIsReminderOpen(true)}
             onOpenAddClass={() => {

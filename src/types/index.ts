@@ -26,6 +26,7 @@ export interface TeacherAccount {
   photoUrl?: string;
   dob?: string; // YYYY-MM-DD
   createdAt: string;
+  updatedAt?: string;
   registeredAt?: string;
   lastActiveAt?: string;
   lastLoginAt?: string;
@@ -85,6 +86,7 @@ export interface AuthSession {
   role: AuthRole;
   currentTeacher: TeacherAccount | null;
   currentAdmin: SchoolAdminAccount | null;
+  loggedInAt?: string;
 }
 
 export interface SchoolProfile {

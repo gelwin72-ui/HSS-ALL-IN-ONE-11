@@ -632,6 +632,10 @@
     "/schools/{schoolCode}/permanentlyDeletedTeachers/{teacherId}": {
       "schema": "deleted_teacher_markers",
       "description": "Permanently removed teacher markers managed by School Admin"
+    },
+    "/schools/{schoolCode}/permanentlyDeletedTeacherEmails/{emailKey}": {
+      "schema": "deleted_teacher_markers",
+      "description": "Permanently removed teacher email markers managed by School Admin"
     }
   }
 }

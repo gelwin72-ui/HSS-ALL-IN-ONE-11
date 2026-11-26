@@ -42,6 +42,7 @@ import {
   signOut,
   firestore,
   fsDoc,
+  fsGetDoc,
   fsSetDoc,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
@@ -129,6 +130,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
   const [adminPrincipalName, setAdminPrincipalName] = useState('');
   const [adminDesignation, setAdminDesignation] = useState('Principal');
 
+  const syncUserRootDoc = async (uid: string, payload: Record<string, any>, fallbackCreatedAt?: string) => {
+    if (!firestore || !uid) return;
+    const userRef = fsDoc(firestore, `users/${uid}`);
+    let exists = false;
+    let existingRole: string | undefined;
+    try {
+      const snap = await fsGetDoc(userRef);
+      if (snap.exists()) {
+        exists = true;
+        existingRole = snap.data()?.role;
+      }
+    } catch {}
+
+    const safePayload: Record<string, any> = { ...payload };
+    if (exists) {
+      if (existingRole === 'admin' || existingRole === 'schoolAdmin') {
+        safePayload.role = existingRole;
+      }
+      delete safePayload.createdAt;
+      delete safePayload.userId;
+      delete safePayload.uid;
+    } else {
+      safePayload.userId = uid;
+      safePayload.uid = uid;
+      if (fallbackCreatedAt && !safePayload.createdAt) {
+        safePayload.createdAt = fallbackCreatedAt;
+      }
+    }
+    await fsSetDoc(userRef, safePayload, { merge: true });
+  };
+
   // 1-Click Google Sign In (Firebase Auth + Multi-Device Firestore Sync)
   const handleGoogleSignIn = async () => {
     if (isLoading) return;
@@ -177,7 +209,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
           createdAt: nowG,
           lastActiveAt: nowG
         };
-        StorageService.registerTeacherAccount(activeTeacher);
       } else {
         activeTeacher = {
           ...activeTeacher,
@@ -194,6 +225,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
       const sanitizedTeacher: TeacherAccount = { ...activeTeacher };
       delete sanitizedTeacher.password;
 
+      // Write /users/{uid} FIRST so tenant Firestore rules resolve schoolCode cleanly before school subcollection restore
+      await syncUserRootDoc(user.uid, {
+        email: cleanEmail,
+        gmail: cleanEmail,
+        role: 'teacher',
+        schoolCode: gCode,
+        schoolName: sanitizedTeacher.schoolName || "St. Sebastian's Higher Secondary School",
+        displayName: sanitizedTeacher.name,
+        name: sanitizedTeacher.name,
+        phone: sanitizedTeacher.phone || '',
+        dob: sanitizedTeacher.dob || '',
+        status: 'active',
+        teacherAccount: sanitizedTeacher,
+        updatedAt: nowG
+      }, nowG);
+
+      // Restore all classrooms, students, attendance, exams, marks, timetables, and reminders from Firestore
+      const restoredG = await CloudSync.restoreTeacherClassroom(user.uid, cleanEmail, gCode).catch(() => null);
+      if (restoredG?.activeClassId) {
+        sanitizedTeacher.teacherClassId = restoredG.activeClassId;
+        if (restoredG.classItem?.className) {
+          sanitizedTeacher.assignedClass = restoredG.classItem.className;
+        }
+        StorageService.setActiveClassId(restoredG.activeClassId);
+      }
+
+      const updatedAccountsG = StorageService.getTeacherAccounts();
+      const idxG = updatedAccountsG.findIndex(a => a.id === user.uid || (a.email || '').toLowerCase() === cleanEmail);
+      if (idxG >= 0) {
+        updatedAccountsG[idxG] = { ...updatedAccountsG[idxG], ...sanitizedTeacher };
+        StorageService.saveTeacherAccounts(updatedAccountsG);
+      } else {
+        StorageService.registerTeacherAccount(sanitizedTeacher);
+      }
+
       const updatedTeacher: TeacherInfo = {
         teacherName: sanitizedTeacher.name,
         email: cleanEmail,
@@ -202,9 +268,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
       };
       StorageService.saveTeacherInfo(updatedTeacher);
 
+      const refreshedSchool = StorageService.getSchoolProfile();
       StorageService.saveSchoolProfile({
-        ...currentSchool,
-        schoolName: sanitizedTeacher.schoolName || currentSchool.schoolName,
+        ...refreshedSchool,
+        schoolName: sanitizedTeacher.schoolName || refreshedSchool.schoolName,
         schoolCode: gCode
       });
 
@@ -212,28 +279,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         isLoggedIn: true,
         role: 'teacher',
         currentTeacher: sanitizedTeacher,
-        currentAdmin: null
+        currentAdmin: null,
+        loggedInAt: nowG
       });
-
-      // Write /users/{uid} FIRST so tenant Firestore rules resolve schoolCode cleanly
-      if (firestore) {
-        await fsSetDoc(fsDoc(firestore, `users/${user.uid}`), {
-          userId: user.uid,
-          uid: user.uid,
-          email: cleanEmail,
-          gmail: cleanEmail,
-          role: 'teacher',
-          schoolCode: gCode,
-          schoolName: sanitizedTeacher.schoolName || "St. Sebastian's Higher Secondary School",
-          displayName: sanitizedTeacher.name,
-          name: sanitizedTeacher.name,
-          phone: sanitizedTeacher.phone || '',
-          dob: sanitizedTeacher.dob || '',
-          status: 'active',
-          teacherAccount: sanitizedTeacher,
-          updatedAt: nowG
-        }, { merge: true });
-      }
 
       await CloudSync.saveTeacherToSchool(gCode, sanitizedTeacher);
       await CloudSync.recordGmailEntry(cleanEmail, {
@@ -372,8 +420,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         return;
       }
 
-      const initialClassId = 'class-' + Date.now();
+      let restoredExisting: { success: boolean; activeClassId?: string; classItem?: ClassItem; classes?: ClassItem[] } | null = null;
+      if (!isNewUser) {
+        await CloudSync.fetchFromCloud(authUser);
+        await syncUserRootDoc(firebaseUid, {
+          email: cleanEmail,
+          gmail: cleanEmail,
+          role: 'teacher',
+          schoolCode: cleanSchoolCode,
+          schoolName: cleanSchoolName,
+          displayName: signupName.trim(),
+          name: signupName.trim(),
+          phone: signupPhone.trim(),
+          dob: signupDob.trim(),
+          status: 'active',
+          updatedAt: nowIso
+        }, nowIso);
+        restoredExisting = await CloudSync.restoreTeacherClassroom(firebaseUid, cleanEmail, cleanSchoolCode).catch(() => null);
+      }
+
+      const existingListBefore = StorageService.getTeacherAccounts();
+      const existingCandidate = existingListBefore.find(
+        a => a.id === firebaseUid || (a.email || '').toLowerCase() === cleanEmail
+      );
+
       const newAccount: TeacherAccount = {
+        ...(existingCandidate || {}),
         id: firebaseUid,
         uid: firebaseUid,
         name: signupName.trim(),
@@ -389,15 +461,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         standard: effectiveStandard,
         stream: effectiveStream,
         section: signupSection,
-        assignedClass: assignedClassName,
+        assignedClass: restoredExisting?.classItem?.className || existingCandidate?.assignedClass || assignedClassName,
         designation: signupDesignation.trim() || `${effectiveSubject} Teacher`,
         dob: signupDob.trim(),
-        createdAt: nowIso,
+        createdAt: existingCandidate?.createdAt || nowIso,
         lastActiveAt: nowIso
       };
+      delete newAccount.password;
 
       let initialClass: ClassItem | null = null;
-      if (effectiveStandard && signupSection) {
+      if (restoredExisting?.classes && restoredExisting.classes.length > 0) {
+        const adoptedId = restoredExisting.activeClassId || restoredExisting.classes[0].id;
+        StorageService.setActiveClassId(adoptedId);
+        newAccount.teacherClassId = adoptedId;
+        newAccount.assignedClass = restoredExisting.classItem?.className || restoredExisting.classes[0].className;
+      } else if (effectiveStandard && signupSection) {
+        const initialClassId = 'class-' + Date.now();
         initialClass = {
           id: initialClassId,
           className: assignedClassName,
@@ -448,7 +527,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         academicYear: signupAcademicYear.trim()
       });
 
-      if (newAccount.teacherClassId) {
+      if (newAccount.teacherClassId && !(restoredExisting?.classes && restoredExisting.classes.length > 0)) {
         const targetCid = newAccount.teacherClassId;
         const currentClass = StorageService.getClassInfo(targetCid);
         StorageService.saveClassInfo({
@@ -466,29 +545,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         isLoggedIn: true,
         role: 'teacher',
         currentTeacher: newAccount,
-        currentAdmin: null
+        currentAdmin: null,
+        loggedInAt: nowIso
       });
 
-      // Write /users/{uid} FIRST so tenant Firestore rules authorize all school writes
-      if (firestore) {
-        await fsSetDoc(fsDoc(firestore, `users/${firebaseUid}`), {
-          userId: firebaseUid,
-          uid: firebaseUid,
-          email: cleanEmail,
-          gmail: cleanEmail,
-          role: 'teacher',
-          schoolCode: cleanSchoolCode,
-          schoolName: cleanSchoolName,
-          displayName: newAccount.name,
-          name: newAccount.name,
-          phone: newAccount.phone,
-          dob: newAccount.dob || '',
-          status: 'active',
-          teacherAccount: newAccount,
-          createdAt: nowIso,
-          updatedAt: nowIso
-        }, { merge: true });
-      }
+      // Write /users/{uid} FIRST so tenant Firestore rules authorize all school writes (preserving createdAt if existing)
+      await syncUserRootDoc(firebaseUid, {
+        email: cleanEmail,
+        gmail: cleanEmail,
+        role: 'teacher',
+        schoolCode: cleanSchoolCode,
+        schoolName: cleanSchoolName,
+        displayName: newAccount.name,
+        name: newAccount.name,
+        phone: newAccount.phone,
+        dob: newAccount.dob || '',
+        status: 'active',
+        teacherAccount: newAccount,
+        updatedAt: nowIso
+      }, nowIso);
 
       await Promise.allSettled([
         CloudSync.saveTeacherToSchool(cleanSchoolCode, newAccount),
@@ -511,7 +586,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         uid: firebaseUid,
         phone: signupPhone.trim(),
         subject: effectiveSubject,
-        assignedClass: assignedClassName,
+        assignedClass: newAccount.assignedClass || assignedClassName,
         designation: newAccount.designation
       }).catch(() => {});
       CloudSync.provisionSchoolSpace(cleanSchoolCode, {
@@ -531,18 +606,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         window.location.protocol === 'file:'
       );
       if (!isStaticHost) {
-        fetch('/api/send-teacher-registration-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            teacherName: newAccount.name,
-            teacherEmail: cleanEmail,
-            teacherId: newAccount.id,
-            schoolCode: cleanSchoolCode,
-            schoolName: cleanSchoolName,
-            registrationTime: nowIso
-          })
-        }).catch(() => {});
+        (async () => {
+          let resolvedAdminEmail = (currentSchool.schoolEmail || '').trim().toLowerCase();
+          if ((!resolvedAdminEmail || !resolvedAdminEmail.includes('@')) && firestore) {
+            try {
+              const spSnap = await fsGetDoc(fsDoc(firestore, `schools/${cleanSchoolCode}/schoolProfile/info`));
+              const spData = spSnap.exists() ? spSnap.data() : null;
+              if (spData?.schoolEmail && String(spData.schoolEmail).includes('@')) {
+                resolvedAdminEmail = String(spData.schoolEmail).trim().toLowerCase();
+              }
+            } catch {
+              // Fall back cleanly if schoolProfile/info hasn't been created yet
+            }
+          }
+          await fetch('/api/send-teacher-registration-email', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              teacherName: newAccount.name,
+              teacherEmail: cleanEmail,
+              teacherId: newAccount.id,
+              schoolCode: cleanSchoolCode,
+              schoolName: cleanSchoolName,
+              registrationTime: nowIso,
+              ...(resolvedAdminEmail && resolvedAdminEmail.includes('@') ? { adminEmail: resolvedAdminEmail } : {})
+            })
+          });
+        })().catch(() => {});
       }
 
       CloudSync.recordTeacherActivity(cleanSchoolCode, {
@@ -636,10 +726,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
       setLoadingText('Loading your Firestore classroom profile...');
       await CloudSync.fetchFromCloud(authUser);
 
-      const [credResult, cloudFull, restored] = await Promise.all([
+      const [credResult, cloudFull] = await Promise.all([
         CloudSync.fetchTeacherCredential(resolvedEmail, enteredSchoolCode).catch(() => null),
-        CloudSync.fetchCompleteUserCloudData(realUid, resolvedEmail, enteredSchoolCode).catch(() => null),
-        CloudSync.restoreTeacherClassroom(realUid, resolvedEmail, enteredSchoolCode).catch(() => null)
+        CloudSync.fetchCompleteUserCloudData(realUid, resolvedEmail, enteredSchoolCode).catch(() => null)
       ]);
 
       if (credResult && (credResult as any).found && (credResult as any).reason === 'status_inactive') {
@@ -707,6 +796,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
       };
       delete match.password;
 
+      // Ensure /users/{uid}.schoolCode is synced BEFORE querying school-scoped Firestore subcollections
+      await syncUserRootDoc(realUid, {
+        email: resolvedEmail,
+        gmail: resolvedEmail,
+        role: 'teacher',
+        schoolCode: cleanSchoolCode,
+        schoolName: match.schoolName || "St. Sebastian's Higher Secondary School",
+        displayName: match.name,
+        name: match.name,
+        phone: match.phone || '',
+        dob: match.dob || '',
+        status: 'active',
+        teacherAccount: match,
+        updatedAt: nowIso
+      }, match.createdAt || nowIso);
+
+      // Sequentially restore all classrooms, students, attendance, exams, marks, timetables, and reminders
+      const restored = await CloudSync.restoreTeacherClassroom(realUid, resolvedEmail, cleanSchoolCode).catch(() => null);
+
       if (restored?.activeClassId) {
         match.teacherClassId = restored.activeClassId;
         if (restored.classItem?.className) {
@@ -723,7 +831,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         }
       }
 
-      StorageService.removeDeletedTeacherId(match.id, resolvedEmail);
       StorageService.removeTemporarilyDeletedTeacherId(match.id, resolvedEmail);
 
       const allAccounts = StorageService.getTeacherAccounts();
@@ -755,29 +862,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         isLoggedIn: true,
         role: 'teacher',
         currentTeacher: match,
-        currentAdmin: null
+        currentAdmin: null,
+        loggedInAt: nowIso
       });
 
-      if (firestore) {
-        await fsSetDoc(fsDoc(firestore, `users/${realUid}`), {
-          userId: realUid,
-          uid: realUid,
-          email: resolvedEmail,
-          gmail: resolvedEmail,
-          role: 'teacher',
-          schoolCode: cleanSchoolCode,
-          schoolName: match.schoolName || "St. Sebastian's Higher Secondary School",
-          displayName: match.name,
-          name: match.name,
-          phone: match.phone || '',
-          dob: match.dob || '',
-          status: 'active',
-          teacherAccount: match,
-          updatedAt: nowIso
-        }, { merge: true });
-      }
+      await syncUserRootDoc(realUid, {
+        teacherAccount: match,
+        schoolCode: cleanSchoolCode,
+        updatedAt: nowIso
+      }, match.createdAt || nowIso);
 
-      Promise.allSettled([
+      await Promise.allSettled([
         CloudSync.saveTeacherToSchool(cleanSchoolCode, match),
         CloudSync.recordGmailEntry(resolvedEmail, {
           role: 'teacher',
@@ -792,7 +887,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
           subject: match.subject || match.primarySubject,
           assignedClass: match.assignedClass,
           designation: match.designation
-        }),
+        })
+      ]);
+
+      Promise.allSettled([
         CloudSync.provisionSchoolSpace(cleanSchoolCode, {
           schoolProfile: StorageService.getSchoolProfile(),
           teacher: match,
@@ -981,7 +1079,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
         }).catch(() => {});
       }).catch(() => {});
 
-      CloudSync.pushToCloud(authUser).catch(() => {});
       CloudSync.startRealtimeSync(authUser);
 
       CloudSync.recordLoginActivity(cleanSchoolCode, {
@@ -1055,13 +1152,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
 
       if (!backendDispatched) {
         // Send password reset email directly through Firebase Authentication
-        // This sends an encrypted one-time reset link directly to the user's inbox
-        // without storing, exposing, or modifying passwords in the database.
-        await sendPasswordResetEmail(auth, cleanEmail);
+        // with HSS ALL IN ONE return URL configuration.
+        const continueUrl =
+          typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')
+            ? 'https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-11/'
+            : typeof window !== 'undefined'
+              ? `${window.location.origin}${import.meta.env.BASE_URL || '/'}`
+              : 'https://gelwin72-ui.github.io/HSS-ALL-IN-ONE-11/';
+        try {
+          await sendPasswordResetEmail(auth, cleanEmail, {
+            url: continueUrl,
+            handleCodeInApp: false
+          });
+        } catch (resetUrlErr: any) {
+          if (
+            resetUrlErr?.code === 'auth/unauthorized-continue-uri' ||
+            resetUrlErr?.code === 'auth/invalid-continue-uri'
+          ) {
+            await sendPasswordResetEmail(auth, cleanEmail);
+          } else {
+            throw resetUrlErr;
+          }
+        }
       }
 
       setSuccessMsg(
-        `A secure password reset link has been dispatched to ${cleanEmail}. Please check your inbox (and spam/junk folder) and click the link to choose your new password. Once updated, you can return here to log in.`
+        `A secure HSS ALL IN ONE password reset link has been dispatched to ${cleanEmail}. Please check your inbox (and spam/junk folder) and click the link to choose your new password. Once updated, you can return here to log in.`
       );
     } catch (err: any) {
       console.warn('Password reset error:', err);
@@ -1890,10 +2006,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onAdminL
               <div className="border-b border-[#2D3139] pb-3">
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
                   <KeyRound className="w-5 h-5 text-purple-400" />
-                  Forgot Password? Secure Account Recovery
+                  HSS ALL IN ONE • Password Reset & Recovery
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  Recover your account safely using Firebase Authentication. Enter your registered email address to receive an official password reset link.
+                  Recover your HSS ALL IN ONE account safely via Firebase Authentication. Enter your registered Gmail / email address to receive an official password reset link.
                 </p>
               </div>
 

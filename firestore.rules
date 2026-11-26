@@ -991,17 +991,28 @@ service cloud.firestore {
       }
 
       match /temporarilyDeletedTeachers/{teacherId} {
-        allow get: if isValidKey(schoolCode) && isValidId(teacherId) && isSchoolMemberOrAdmin(schoolCode);
+        allow get: if isValidKey(schoolCode) && isValidId(teacherId) && (isOwner(teacherId) || isSchoolMemberOrAdmin(schoolCode));
+        allow list: if isAdmin();
+        allow create, update: if isValidKey(schoolCode) && isValidId(teacherId) && isValidDeletedMarker(incoming()) && isAdmin();
+        allow delete: if isValidKey(schoolCode) && isValidId(teacherId) && (isOwner(teacherId) || isAdmin());
+      }
+
+      match /permanentlyDeletedTeachers/{teacherId} {
+        allow get: if isValidKey(schoolCode) && isValidId(teacherId) && (isOwner(teacherId) || isSchoolMemberOrAdmin(schoolCode));
         allow list: if isAdmin();
         allow create, update: if isValidKey(schoolCode) && isValidId(teacherId) && isValidDeletedMarker(incoming()) && isAdmin();
         allow delete: if isValidKey(schoolCode) && isValidId(teacherId) && isAdmin();
       }
 
-      match /permanentlyDeletedTeachers/{teacherId} {
-        allow get: if isValidKey(schoolCode) && isValidId(teacherId) && isSchoolMemberOrAdmin(schoolCode);
+      match /permanentlyDeletedTeacherEmails/{emailKey} {
+        allow get: if isValidKey(schoolCode) && isValidKey(emailKey) && isSignedIn() && (
+          isSchoolMemberOrAdmin(schoolCode) ||
+          resource == null ||
+          existing().email == request.auth.token.email
+        );
         allow list: if isAdmin();
-        allow create, update: if isValidKey(schoolCode) && isValidId(teacherId) && isValidDeletedMarker(incoming()) && isAdmin();
-        allow delete: if isValidKey(schoolCode) && isValidId(teacherId) && isAdmin();
+        allow create, update: if isValidKey(schoolCode) && isValidKey(emailKey) && isValidDeletedMarker(incoming()) && isAdmin();
+        allow delete: if isValidKey(schoolCode) && isValidKey(emailKey) && isAdmin();
       }
     }
   }

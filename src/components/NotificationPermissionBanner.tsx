@@ -3,6 +3,7 @@ import { Bell, X, ShieldCheck, Sparkles, Smartphone, CheckCircle2 } from 'lucide
 import { requestAndSaveFCMToken, isRunningInAndroidApp, getCachedFCMToken } from '../utils/fcm';
 import { auth } from '../utils/firebase';
 import { StorageService } from '../utils/storage';
+import { safeGetItem, safeSetItem } from '../utils/safeStorage';
 
 const DISMISSED_KEY = 'hss_push_banner_dismissed_v2';
 
@@ -29,7 +30,7 @@ export const NotificationPermissionBanner: React.FC = () => {
       }
 
       // Check if user previously dismissed prompt
-      const dismissed = localStorage.getItem(DISMISSED_KEY);
+      const dismissed = safeGetItem(DISMISSED_KEY);
       if (dismissed) {
         const dismissedTime = parseInt(dismissed, 10);
         // Only re-check after 7 days if previously dismissed
@@ -76,12 +77,12 @@ export const NotificationPermissionBanner: React.FC = () => {
 
       if (token) {
         setIsGranted(true);
-        localStorage.setItem(DISMISSED_KEY, 'granted');
+        safeSetItem(DISMISSED_KEY, 'granted');
         setTimeout(() => {
           setIsVisible(false);
         }, 1500);
       } else {
-        localStorage.setItem(DISMISSED_KEY, Date.now().toString());
+        safeSetItem(DISMISSED_KEY, Date.now().toString());
         setIsVisible(false);
       }
     } catch (err) {
@@ -93,7 +94,7 @@ export const NotificationPermissionBanner: React.FC = () => {
   };
 
   const handleDismiss = () => {
-    localStorage.setItem(DISMISSED_KEY, Date.now().toString());
+    safeSetItem(DISMISSED_KEY, Date.now().toString());
     setIsVisible(false);
   };
 

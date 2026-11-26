@@ -52,6 +52,7 @@ import {
   ConnectedDevice
 } from '../types';
 import { StorageService } from '../utils/storage';
+import { safeGetAllKeys, safeGetItem } from '../utils/safeStorage';
 import { exportStudentsToCSV, exportAttendanceToCSV } from '../utils/csvHelper';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { auth, googleProvider, signInWithPopup, signOut, firebaseConfig, uploadFileToFirebaseStorage } from '../utils/firebase';
@@ -417,14 +418,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const approxStorageBytes = (() => {
     let total = 0;
     try {
-      for (let key in localStorage) {
-        if (Object.prototype.hasOwnProperty.call(localStorage, key) && key.startsWith('hss_')) {
-          const itemVal = localStorage.getItem(key);
+      safeGetAllKeys().forEach(key => {
+        if (key.startsWith('hss_')) {
+          const itemVal = safeGetItem(key);
           if (itemVal) {
             total += ((itemVal?.length || 0) + (key?.length || 0)) * 2;
           }
         }
-      }
+      });
     } catch (e) {
       console.warn('Storage calculation error:', e);
     }

@@ -256,12 +256,13 @@ export const TimetableScreen: React.FC<TimetableScreenProps> = ({
       if (activeTeacherId) {
         const myUpdatedSlots = updatedSlots.filter(s => s.teacherId === activeTeacherId);
         if (myUpdatedSlots.length > 0) {
-          await CloudSync.saveTimetablesToSchool(schoolCode, myUpdatedSlots).catch(err =>
+          await CloudSync.saveTimetablesToSchool(schoolCode, myUpdatedSlots, activeTeacherId).catch(err =>
             console.warn('Firestore saveTimetablesToSchool error:', err)
           );
         }
       }
     }
+    CloudSync.scheduleAutoSync(true);
 
     setIsTimingsModalOpen(false);
     showToast('Period start & end times saved successfully!');
@@ -512,10 +513,11 @@ export const TimetableScreen: React.FC<TimetableScreenProps> = ({
 
     const generated = StorageService.generateTeacherStandardTimetable(sampleTeacher, classInfo.className);
     if (schoolCode && generated.length > 0) {
-      CloudSync.saveTimetablesToSchool(schoolCode, generated).catch(err =>
+      CloudSync.saveTimetablesToSchool(schoolCode, generated, activeTeacherId || undefined).catch(err =>
         console.warn('Firestore auto-generate timetable sync error:', err)
       );
     }
+    CloudSync.scheduleAutoSync(true);
     refreshTimetables();
     showToast('Weekly timetable template automatically generated and saved!');
   };

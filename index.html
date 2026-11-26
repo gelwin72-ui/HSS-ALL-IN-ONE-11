@@ -152,6 +152,28 @@
           var root = document.getElementById('root');
           return root && root.getAttribute('data-mounted') === 'true';
         }
+        var host = (window.location && window.location.hostname) || '';
+        var isPreviewHost =
+          host === 'localhost' ||
+          host === '127.0.0.1' ||
+          host.indexOf('.run.app') !== -1 ||
+          (function () {
+            try { return window.self !== window.top; } catch (e) { return true; }
+          })();
+        if (isPreviewHost) {
+          try {
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              navigator.serviceWorker.getRegistrations().then(function (regs) {
+                regs.forEach(function (r) { r.unregister().catch(function () {}); });
+              }).catch(function () {});
+            }
+            if ('caches' in window && caches.keys) {
+              caches.keys().then(function (keys) {
+                keys.forEach(function (k) { caches.delete(k).catch(function () {}); });
+              }).catch(function () {});
+            }
+          } catch (e) {}
+        }
         async function clearSwAndReload() {
           try {
             if ('serviceWorker' in navigator) {
@@ -214,8 +236,8 @@
           if (msg) bootError = msg;
           if (isAssetErr) {
             try {
-              if (!sessionStorage.getItem('hss_sw_recovery_v1')) {
-                sessionStorage.setItem('hss_sw_recovery_v1', '1');
+              if (!window.sessionStorage.getItem('hss_sw_recovery_v1')) {
+                window.sessionStorage.setItem('hss_sw_recovery_v1', '1');
                 clearSwAndReload();
                 return;
               }
@@ -227,7 +249,6 @@
           if (isMounted()) return;
           var reason = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : 'Startup promise rejected';
           bootError = reason;
-          showRecovery(bootError);
         });
         setTimeout(function () {
           if (!isMounted()) {
@@ -236,6 +257,6 @@
         }, 9000);
       })();
     </script>
-    <script type="module" src="./src/main.tsx"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

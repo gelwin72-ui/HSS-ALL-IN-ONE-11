@@ -49,6 +49,7 @@ import {
   ConnectedDevice
 } from '../types';
 import { StorageService, registerStorageMutationListener, setStorageMutationSilenced } from './storage';
+import { safeGetItem, safeSetItem, safeRemoveItem } from './safeStorage';
 
 export interface ClassScopedData {
   students: Student[];
@@ -104,6 +105,8 @@ class CloudSyncManager {
   private unsubscribeFirestoreEmailSnapshot: (() => void) | null = null;
   private unsubscribeFirestoreUserSnapshot: (() => void) | null = null;
   private unsubscribeBroadcastsSnapshot: (() => void) | null = null;
+  private unsubscribeFirestoreBroadcastsSnapshot: (() => void) | null = null;
+  private unsubscribeSchoolRtdbBroadcastsSnapshot: (() => void) | null = null;
   private isApplyingRemoteUpdate = false;
   private lastSavedPayloadHash: string = '';
   private quotaExhaustedUntil: number = 0;
@@ -111,32 +114,27 @@ class CloudSyncManager {
   private lastSynthesisReport: SynthesisReport | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
   private deviceId: string = (() => {
-    let id = '';
-    try {
-      id = localStorage.getItem('hss_client_device_id') || '';
-    } catch {}
+    let id = safeGetItem('hss_client_device_id') || '';
     if (!id) {
       id = 'dev_' + Math.random().toString(36).substring(2, 11) + '_' + Date.now().toString(36);
-      try {
-        localStorage.setItem('hss_client_device_id', id);
-      } catch {}
+      safeSetItem('hss_client_device_id', id);
     }
     return id;
   })();
 
   constructor() {
-    this.lastSyncedAt = localStorage.getItem('hss_last_cloud_sync') || undefined;
-    this.activeSyncEmail = localStorage.getItem('hss_active_sync_email') || undefined;
+    this.lastSyncedAt = safeGetItem('hss_last_cloud_sync') || undefined;
+    this.activeSyncEmail = safeGetItem('hss_active_sync_email') || undefined;
 
     try {
-      const storedReport = localStorage.getItem('hss_last_synthesis_report');
+      const storedReport = safeGetItem('hss_last_synthesis_report');
       if (storedReport) {
         this.lastSynthesisReport = JSON.parse(storedReport);
       }
     } catch {}
 
     // Check for pending offline changes from previous session
-    if (typeof localStorage !== 'undefined' && localStorage.getItem('hss_pending_offline_sync') === 'true') {
+    if (safeGetItem('hss_pending_offline_sync') === 'true') {
       this.saveState = 'offline';
       setTimeout(() => this.flushPendingOfflineSync(), 1500);
     }
@@ -233,10 +231,8 @@ class CloudSyncManager {
   }
 
   public getDeviceCustomName(): string {
-    try {
-      const stored = localStorage.getItem('hss_device_custom_name');
-      if (stored) return stored;
-    } catch {}
+    const stored = safeGetItem('hss_device_custom_name');
+    if (stored) return stored;
     const platform = this.detectDevicePlatform();
     if (platform === 'Android APK') return 'Android Mobile APK';
     if (platform === 'PWA Mobile') return 'Mobile PWA App';
@@ -252,10 +248,8 @@ class CloudSyncManager {
 
   public setDeviceCustomName(name: string) {
     if (!name || !name.trim()) return;
-    try {
-      localStorage.setItem('hss_device_custom_name', name.trim());
-      this.scheduleAutoSync(true);
-    } catch {}
+    safeSetItem('hss_device_custom_name', name.trim());
+    this.scheduleAutoSync(true);
   }
 
   private scheduleCatchUpSync() {
@@ -296,17 +290,17 @@ class CloudSyncManager {
   }
 
   public getActiveSyncEmail(): string | undefined {
-    return this.activeSyncEmail || localStorage.getItem('hss_active_sync_email') || auth?.currentUser?.email || undefined;
+    return this.activeSyncEmail || safeGetItem('hss_active_sync_email') || auth?.currentUser?.email || undefined;
   }
 
   public setActiveSyncEmail(email?: string) {
     if (email) {
       const clean = email.trim().toLowerCase();
       this.activeSyncEmail = clean;
-      localStorage.setItem('hss_active_sync_email', clean);
+      safeSetItem('hss_active_sync_email', clean);
     } else {
       this.activeSyncEmail = undefined;
-      localStorage.removeItem('hss_active_sync_email');
+      safeRemoveItem('hss_active_sync_email');
     }
     this.notify(this.getStatus());
   }
@@ -359,9 +353,7 @@ class CloudSyncManager {
     this.retryAttempt = 0;
     const ok = await this.pushToCloud();
     if (ok) {
-      try {
-        localStorage.removeItem('hss_pending_offline_sync');
-      } catch {}
+      safeRemoveItem('hss_pending_offline_sync');
     }
     return ok;
   }
@@ -376,9 +368,7 @@ class CloudSyncManager {
       if (typeof navigator !== 'undefined' && navigator.onLine) {
         const ok = await this.pushToCloud();
         if (ok) {
-          try {
-            localStorage.removeItem('hss_pending_offline_sync');
-          } catch {}
+          safeRemoveItem('hss_pending_offline_sync');
           this.retryAttempt = 0;
         } else {
           this.scheduleOfflineRetry();
@@ -907,12 +897,12 @@ class CloudSyncManager {
 
       if (bundle.lastSyncedAt) {
         this.lastSyncedAt = bundle.lastSyncedAt;
-        localStorage.setItem('hss_last_cloud_sync', bundle.lastSyncedAt);
+        safeSetItem('hss_last_cloud_sync', bundle.lastSyncedAt);
       }
 
       this.lastSynthesisReport = report;
       try {
-        localStorage.setItem('hss_last_synthesis_report', JSON.stringify(report));
+        safeSetItem('hss_last_synthesis_report', JSON.stringify(report));
       } catch {}
 
       // Broadcast across open browser tabs / windows in 0ms
@@ -993,9 +983,7 @@ class CloudSyncManager {
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      try {
-        localStorage.setItem('hss_pending_offline_sync', 'true');
-      } catch {}
+      safeSetItem('hss_pending_offline_sync', 'true');
       this.setSaveState('offline');
       this.notify('offline');
       this.scheduleOfflineRetry();
@@ -1290,16 +1278,20 @@ class CloudSyncManager {
         }
 
         if (bundle.timetablePrefs && Object.keys(bundle.timetablePrefs).length > 0) {
+          const prefKey = StorageService.getTimetablePrefKey(schoolCode, currentUser.uid);
+          const myPref = bundle.timetablePrefs[prefKey] || Object.values(bundle.timetablePrefs)[0];
+          const prefsDocPayload = {
+            ownerUid: currentUser.uid,
+            schoolCode,
+            teacherId: currentUser.uid,
+            includeSaturday: Boolean(myPref?.includeSaturday),
+            periodTimings: Array.isArray(myPref?.periodTimings) ? myPref.periodTimings.slice(0, 24) : [],
+            prefs: { [prefKey]: myPref || {} },
+            updatedAt: nowIso
+          };
           promises.push(
-            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/timetablePrefs/config`), {
-              ownerUid: currentUser.uid,
-              schoolCode,
-              teacherId: currentUser.uid,
-              includeSaturday: Boolean(bundle.timetablePrefs.includeSaturday),
-              periodTimings: Array.isArray(bundle.timetablePrefs.periodTimings) ? bundle.timetablePrefs.periodTimings : [],
-              prefs: bundle.timetablePrefs,
-              updatedAt: nowIso
-            }, { merge: true }).catch(e => console.warn('Firestore timetablePrefs sync note:', e))
+            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/timetablePrefs/${currentUser.uid}`), prefsDocPayload, { merge: true }).catch(e => console.warn('Firestore teacher timetablePrefs sync note:', e)),
+            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/timetablePrefs/config`), prefsDocPayload, { merge: true }).catch(e => console.warn('Firestore timetablePrefs sync note:', e))
           );
         }
 
@@ -1438,21 +1430,17 @@ class CloudSyncManager {
         } catch {}
       }
 
-      try {
-        localStorage.removeItem('hss_pending_offline_sync');
-      } catch {}
+      safeRemoveItem('hss_pending_offline_sync');
       this.retryAttempt = 0;
       this.lastSavedPayloadHash = currentHash;
       this.lastSyncedAt = bundle.lastSyncedAt;
-      localStorage.setItem('hss_last_cloud_sync', bundle.lastSyncedAt);
+      safeSetItem('hss_last_cloud_sync', bundle.lastSyncedAt);
       this.setSaveState('saved');
       this.notify('synced');
       return true;
     } catch (err: any) {
       console.error('Sync status error:', err);
-      try {
-        localStorage.setItem('hss_pending_offline_sync', 'true');
-      } catch {}
+      safeSetItem('hss_pending_offline_sync', 'true');
       this.setSaveState('error');
       this.scheduleOfflineRetry();
       this.notify('error', err);
@@ -1907,7 +1895,7 @@ class CloudSyncManager {
 
       this.setActiveSyncEmail(cleanEmail);
       this.lastSyncedAt = now;
-      localStorage.setItem('hss_last_cloud_sync', now);
+      safeSetItem('hss_last_cloud_sync', now);
       this.notify('synced');
       return true;
     } catch (err) {
@@ -1920,55 +1908,92 @@ class CloudSyncManager {
   public async fetchFromCloud(user: FirebaseUser): Promise<{ found: boolean; data?: UserCloudBundle }> {
     try {
       this.notify('syncing');
+      const candidates: Array<{ bundle: UserCloudBundle; ts: string; source: string }> = [];
+      const lookups: Promise<any>[] = [];
+
       // 1. Fetch from Firestore users/{uid}
       if (firestore) {
-        try {
-          const fsSnap = await fsGetDoc(fsDoc(firestore, 'users', user.uid)).catch(() => null);
-          if (fsSnap && fsSnap.exists()) {
-            const fsData = fsSnap.data();
-            if (fsData && fsData.appData) {
-              const cloudBundle = fsData.appData as UserCloudBundle;
-              this.applyCloudBundle(cloudBundle);
-              this.lastSyncedAt = fsData.lastSyncedAt || cloudBundle.lastSyncedAt;
-              if (user.email) {
-                this.setActiveSyncEmail(user.email);
+        lookups.push(
+          fsGetDoc(fsDoc(firestore, 'users', user.uid))
+            .then(fsSnap => {
+              if (fsSnap && fsSnap.exists()) {
+                const fsData = fsSnap.data();
+                if (fsData && fsData.appData) {
+                  const bundle = fsData.appData as UserCloudBundle;
+                  candidates.push({
+                    bundle,
+                    ts: fsData.lastSyncedAt || fsData.updatedAt || bundle.lastSyncedAt || '',
+                    source: 'fs_users'
+                  });
+                }
               }
-              this.notify('synced');
-              return { found: true, data: cloudBundle };
-            }
-          }
-        } catch {}
+            })
+            .catch(() => null)
+        );
       }
 
-      // 2. Fetch from email_accounts
+      // 2. Fetch from email_accounts (Firestore + RTDB)
       if (user.email) {
-        const emailRes = await this.fetchAccountByEmail(user.email);
-        if (emailRes.found && emailRes.appData) {
-          this.applyCloudBundle(emailRes.appData);
-          this.setActiveSyncEmail(user.email);
-          this.lastSyncedAt = emailRes.lastSyncedAt;
-          this.notify('synced');
-          return { found: true, data: emailRes.appData };
-        }
+        lookups.push(
+          this.fetchAccountByEmail(user.email)
+            .then(emailRes => {
+              if (emailRes.found && emailRes.appData) {
+                candidates.push({
+                  bundle: emailRes.appData,
+                  ts: emailRes.lastSyncedAt || emailRes.appData.lastSyncedAt || '',
+                  source: 'email_accounts'
+                });
+              }
+            })
+            .catch(() => null)
+        );
       }
 
-      // 3. Fetch from RTDB users/{uid} (Fallback)
+      // 3. Fetch from RTDB users/{uid}
       if (database) {
         const userRefPath = ref(database, 'users/' + user.uid);
-        const snap = await get(userRefPath).catch(() => null);
-        if (snap && snap.exists()) {
-          const remote = snap.val();
-          if (remote && remote.appData) {
-            const cloudBundle = remote.appData as UserCloudBundle;
-            this.applyCloudBundle(cloudBundle);
-            this.lastSyncedAt = remote.lastSyncedAt || cloudBundle.lastSyncedAt;
-            if (user.email) {
-              this.setActiveSyncEmail(user.email);
-            }
-            this.notify('synced');
-            return { found: true, data: cloudBundle };
-          }
+        lookups.push(
+          get(userRefPath)
+            .then(snap => {
+              if (snap && snap.exists()) {
+                const remote = snap.val();
+                if (remote && remote.appData) {
+                  const bundle = remote.appData as UserCloudBundle;
+                  candidates.push({
+                    bundle,
+                    ts: remote.lastSyncedAt || bundle.lastSyncedAt || '',
+                    source: 'rtdb_users'
+                  });
+                }
+              }
+            })
+            .catch(() => null)
+        );
+      }
+
+      await Promise.race([
+        Promise.allSettled(lookups),
+        new Promise<void>(resolve => setTimeout(resolve, 3500))
+      ]);
+
+      if (candidates.length > 0) {
+        // Apply oldest-to-newest or synthesize all so no cross-device records are missed, picking newest metadata
+        candidates.sort((a, b) => (a.ts || '').localeCompare(b.ts || ''));
+        let latestBundle = candidates[candidates.length - 1].bundle;
+        for (const c of candidates) {
+          this.applyCloudBundle(c.bundle, c.bundle.deviceId);
+          latestBundle = c.bundle;
         }
+        const newestTs = candidates[candidates.length - 1].ts || latestBundle.lastSyncedAt;
+        if (newestTs) {
+          this.lastSyncedAt = newestTs;
+          safeSetItem('hss_last_cloud_sync', newestTs);
+        }
+        if (user.email) {
+          this.setActiveSyncEmail(user.email);
+        }
+        this.notify('synced');
+        return { found: true, data: latestBundle };
       }
 
       if (user.email) {
@@ -1985,7 +2010,7 @@ class CloudSyncManager {
 
   public async forceFetchFromCloud(user: FirebaseUser): Promise<{ found: boolean; data?: UserCloudBundle }> {
     this.lastSyncedAt = undefined;
-    localStorage.removeItem('hss_last_cloud_sync');
+    safeRemoveItem('hss_last_cloud_sync');
     return this.fetchFromCloud(user);
   }
 
@@ -2031,6 +2056,44 @@ class CloudSyncManager {
         );
       } catch (e) {
         console.warn('Could not establish RTDB snapshot listener', e);
+      }
+    }
+
+    if (firestore) {
+      try {
+        const userDocRef = fsDoc(firestore, 'users', user.uid);
+        this.unsubscribeFirestoreUserSnapshot = fsOnSnapshot(
+          userDocRef,
+          (docSnap: any) => {
+            if (this.isApplyingRemoteUpdate) return;
+            if (docSnap && docSnap.exists()) {
+              const data = docSnap.data();
+              if (data && data.appData) {
+                const updateDeviceId = data.deviceId || data.appData?.deviceId;
+                const incomingTimestamp = data.lastSyncedAt || data.appData.lastSyncedAt;
+
+                if (updateDeviceId && updateDeviceId === this.deviceId) {
+                  if (incomingTimestamp) this.lastSyncedAt = incomingTimestamp;
+                  return;
+                }
+
+                if (incomingTimestamp && incomingTimestamp !== this.lastSyncedAt) {
+                  this.applyCloudBundle(data.appData, updateDeviceId);
+                  this.lastSyncedAt = incomingTimestamp;
+                  this.notify('synced');
+                  if (onDataRefreshed) {
+                    onDataRefreshed();
+                  }
+                }
+              }
+            }
+          },
+          (fsErr: any) => {
+            console.warn('Firestore user snapshot listener note:', fsErr);
+          }
+        );
+      } catch (e) {
+        console.warn('Could not establish Firestore user snapshot listener', e);
       }
     }
 
@@ -2145,6 +2208,12 @@ class CloudSyncManager {
       } catch (e) {}
       this.unsubscribeSnapshot = null;
     }
+    if (this.unsubscribeFirestoreUserSnapshot) {
+      try {
+        this.unsubscribeFirestoreUserSnapshot();
+      } catch (e) {}
+      this.unsubscribeFirestoreUserSnapshot = null;
+    }
     if (this.unsubscribeEmailSnapshot) {
       try {
         this.unsubscribeEmailSnapshot();
@@ -2160,49 +2229,162 @@ class CloudSyncManager {
     this.stopRealtimeBroadcasts();
   }
 
-  public startRealtimeBroadcasts(schoolCode: string, onBroadcastsUpdated?: () => void) {
+  public startRealtimeBroadcasts(
+    schoolCode: string,
+    onBroadcastsUpdated?: (broadcasts: PrincipalBroadcast[], hasNewOrUpdated: boolean) => void
+  ) {
     if (!schoolCode) return;
     const cleanCode = this.sanitizeSchoolCode(schoolCode);
 
-    if (this.unsubscribeBroadcastsSnapshot) {
+    this.stopRealtimeBroadcasts();
+
+    const fsMap = new Map<string, PrincipalBroadcast>();
+    const rtdbSchoolMap = new Map<string, PrincipalBroadcast>();
+    const rtdbLegacyMap = new Map<string, PrincipalBroadcast>();
+    let hasLoadedSnapshot = false;
+    let prevSignature = (StorageService.getPrincipalBroadcasts(cleanCode) || [])
+      .map(b => `${b.id}|${b.createdAt || ''}|${b.title || ''}|${b.message || ''}`)
+      .join('||');
+    let prevIds = new Set((StorageService.getPrincipalBroadcasts(cleanCode) || []).map(b => b.id));
+
+    const emitMergedBroadcasts = () => {
+      const merged = new Map<string, PrincipalBroadcast>();
+      rtdbLegacyMap.forEach((v, k) => merged.set(k, v));
+      rtdbSchoolMap.forEach((v, k) => merged.set(k, v));
+      fsMap.forEach((v, k) => merged.set(k, v));
+
+      const mergedList = Array.from(merged.values()).filter(b => b && b.id);
+      mergedList.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+      const nextIds = new Set(mergedList.map(b => b.id));
+      const nextSignature = mergedList
+        .map(b => `${b.id}|${b.createdAt || ''}|${b.title || ''}|${b.message || ''}`)
+        .join('||');
+
+      const hasNewBroadcast = hasLoadedSnapshot && mergedList.some(b => !prevIds.has(b.id));
+      const signatureChanged = nextSignature !== prevSignature;
+
+      setStorageMutationSilenced(true);
       try {
-        this.unsubscribeBroadcastsSnapshot();
-      } catch (e) {}
-      this.unsubscribeBroadcastsSnapshot = null;
+        StorageService.savePrincipalBroadcasts(mergedList);
+
+        // Sync reminders with non-dismissed broadcasts & prune deleted broadcast reminders
+        const existingReminders = StorageService.getReminders();
+        let nextReminders = existingReminders.filter(r => {
+          if (!r || !r.id) return false;
+          if (r.id.startsWith('rem-broadcast-')) {
+            const bid = r.id.replace('rem-broadcast-', '');
+            return nextIds.has(bid);
+          }
+          return true;
+        });
+
+        for (const rb of mergedList) {
+          const remId = `rem-broadcast-${rb.id}`;
+          if (
+            StorageService.isNotificationDismissedForTeacher(rb.id) ||
+            StorageService.isNotificationDismissedForTeacher(remId)
+          ) {
+            continue;
+          }
+          const existsIdx = nextReminders.findIndex(r => r.id === remId);
+          const remEntry: Reminder = {
+            id: remId,
+            title: `📢 Principal Directive: ${rb.title}`,
+            description: `${rb.message} [Target: ${rb.targetAudience || 'All Teachers'}]`,
+            date: rb.date || new Date().toISOString().split('T')[0],
+            time: rb.time || '09:30',
+            repeat: 'none',
+            category: rb.category === 'meeting' ? 'meeting' : rb.category === 'exam' ? 'exam' : 'general',
+            isCompleted: existsIdx >= 0 ? Boolean(nextReminders[existsIdx].isCompleted) : false,
+            createdAt: rb.createdAt || new Date().toISOString()
+          };
+          if (existsIdx >= 0) {
+            nextReminders[existsIdx] = { ...nextReminders[existsIdx], ...remEntry };
+          } else {
+            nextReminders = [remEntry, ...nextReminders];
+          }
+        }
+        StorageService.saveReminders(nextReminders);
+      } finally {
+        setStorageMutationSilenced(false);
+      }
+
+      prevIds = nextIds;
+      prevSignature = nextSignature;
+      hasLoadedSnapshot = true;
+
+      if (onBroadcastsUpdated && (signatureChanged || mergedList.length > 0)) {
+        onBroadcastsUpdated(mergedList, hasNewBroadcast);
+      }
+    };
+
+    if (firestore) {
+      try {
+        const fsBroadcastQuery = fsQuery(
+          fsCollection(firestore, `schools/${cleanCode}/broadcasts`),
+          fsWhere('schoolCode', '==', cleanCode)
+        );
+        this.unsubscribeFirestoreBroadcastsSnapshot = fsOnSnapshot(
+          fsBroadcastQuery,
+          (snapshot: any) => {
+            fsMap.clear();
+            snapshot.forEach((d: any) => {
+              const b = d.data() as PrincipalBroadcast;
+              if (b && (b.id || d.id)) {
+                const bid = b.id || d.id;
+                fsMap.set(bid, { ...b, id: bid, schoolCode: cleanCode });
+              }
+            });
+            emitMergedBroadcasts();
+          },
+          (err: any) => console.warn('Firestore broadcasts listener note:', err)
+        );
+      } catch (e) {
+        console.warn('Could not establish Firestore broadcasts listener:', e);
+      }
     }
 
     if (database) {
+      try {
+        const schoolBroadcastsRef = ref(database, `schools/${cleanCode}/broadcasts`);
+        this.unsubscribeSchoolRtdbBroadcastsSnapshot = onValue(
+          schoolBroadcastsRef,
+          snapshot => {
+            rtdbSchoolMap.clear();
+            if (snapshot.exists()) {
+              snapshot.forEach(childSnap => {
+                const b = childSnap.val() as PrincipalBroadcast;
+                const bid = b?.id || childSnap.key || '';
+                if (b && bid) {
+                  rtdbSchoolMap.set(bid, { ...b, id: bid, schoolCode: cleanCode });
+                }
+              });
+            }
+            emitMergedBroadcasts();
+          },
+          error => console.warn('RTDB school broadcasts listener note:', error)
+        );
+      } catch (e) {
+        console.warn('Could not establish RTDB school broadcasts listener:', e);
+      }
+
       try {
         const broadcastsRefPath = ref(database, 'broadcasts');
         this.unsubscribeBroadcastsSnapshot = onValue(
           broadcastsRefPath,
           snapshot => {
-            const remoteBroadcasts: PrincipalBroadcast[] = [];
+            rtdbLegacyMap.clear();
             if (snapshot.exists()) {
               snapshot.forEach(childSnap => {
                 const b = childSnap.val() as PrincipalBroadcast;
-                if (b && (!b.schoolCode || b.schoolCode.toUpperCase() === cleanCode)) {
-                  remoteBroadcasts.push(b);
+                const bid = b?.id || childSnap.key || '';
+                if (b && bid && (!b.schoolCode || this.sanitizeSchoolCode(b.schoolCode, '') === cleanCode)) {
+                  rtdbLegacyMap.set(bid, { ...b, id: bid, schoolCode: b.schoolCode || cleanCode });
                 }
               });
             }
-
-            remoteBroadcasts.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-            const localBroadcasts = StorageService.getPrincipalBroadcasts();
-            const localIds = new Set(localBroadcasts.map(b => b.id));
-            let changed = false;
-
-            remoteBroadcasts.forEach(rb => {
-              if (!localIds.has(rb.id)) {
-                StorageService.addPrincipalBroadcast(rb);
-                changed = true;
-              }
-            });
-
-            if (changed && onBroadcastsUpdated) {
-              onBroadcastsUpdated();
-            }
+            emitMergedBroadcasts();
           },
           error => {
             console.warn('Error syncing real-time broadcasts:', error);
@@ -2215,6 +2397,18 @@ class CloudSyncManager {
   }
 
   public stopRealtimeBroadcasts() {
+    if (this.unsubscribeFirestoreBroadcastsSnapshot) {
+      try {
+        this.unsubscribeFirestoreBroadcastsSnapshot();
+      } catch {}
+      this.unsubscribeFirestoreBroadcastsSnapshot = null;
+    }
+    if (this.unsubscribeSchoolRtdbBroadcastsSnapshot) {
+      try {
+        this.unsubscribeSchoolRtdbBroadcastsSnapshot();
+      } catch {}
+      this.unsubscribeSchoolRtdbBroadcastsSnapshot = null;
+    }
     if (this.unsubscribeBroadcastsSnapshot) {
       try {
         this.unsubscribeBroadcastsSnapshot();
@@ -2326,6 +2520,12 @@ class CloudSyncManager {
 
     if (firestore) {
       try {
+        // Remove any lingering temporary delete markers so re-login / re-signup takes effect immediately
+        await fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveTeacherKey}`)).catch(() => {});
+        if (teacher.id && teacher.id !== effectiveTeacherKey) {
+          await fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${teacher.id}`)).catch(() => {});
+        }
+
         // Ensure user document exists with matching schoolCode BEFORE writing under schools/{schoolCode}
         if (auth?.currentUser?.uid === effectiveTeacherKey) {
           const existingUserSnap = await fsGetDoc(fsDoc(firestore, `users/${effectiveTeacherKey}`)).catch(() => null);
@@ -2397,6 +2597,265 @@ class CloudSyncManager {
     return true;
   }
 
+  private async deleteAllTeacherOwnedData(
+    cleanCode: string,
+    teacherId: string,
+    cleanEmail: string,
+    teacherUid?: string
+  ): Promise<void> {
+    const candidateIds = Array.from(new Set([teacherId, teacherUid].filter(Boolean) as string[]));
+    const emailKey = cleanEmail ? this.sanitizeEmailKey(cleanEmail) : '';
+    const matchingClassIds = new Set<string>();
+
+    // Discover classes owned by this teacher across local cache, RTDB, and Firestore
+    try {
+      (StorageService.getClassesList() || []).forEach(c => {
+        if (!c || !c.id) return;
+        const cOwner = c.teacherUid || c.teacherId || c.createdByTeacherId || '';
+        const cEmail = (c.createdByTeacherEmail || '').trim().toLowerCase();
+        if (candidateIds.includes(cOwner) || (cleanEmail && cEmail === cleanEmail)) {
+          matchingClassIds.add(c.id);
+        }
+      });
+    } catch {}
+
+    if (database) {
+      try {
+        const clsSnap = await get(ref(database, `schools/${cleanCode}/classes`)).catch(() => null);
+        if (clsSnap && clsSnap.exists()) {
+          clsSnap.forEach(child => {
+            const c = child.val();
+            const cid = c?.id || child.key || '';
+            const cOwner = c?.teacherUid || c?.teacherId || c?.createdByTeacherId || '';
+            const cEmail = (c?.createdByTeacherEmail || '').trim().toLowerCase();
+            if (cid && (candidateIds.includes(cOwner) || (cleanEmail && cEmail === cleanEmail))) {
+              matchingClassIds.add(cid);
+            }
+          });
+        }
+      } catch {}
+    }
+
+    if (firestore) {
+      try {
+        const fsClsSnap = await fsGetDocs(
+          fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes`), fsWhere('schoolCode', '==', cleanCode))
+        ).catch(() => null);
+        if (fsClsSnap) {
+          fsClsSnap.forEach((d: any) => {
+            const c = d.data();
+            const cid = c?.id || d.id;
+            const cOwner = c?.teacherUid || c?.teacherId || c?.createdByTeacherId || '';
+            const cEmail = (c?.createdByTeacherEmail || '').trim().toLowerCase();
+            if (cid && (candidateIds.includes(cOwner) || (cleanEmail && cEmail === cleanEmail))) {
+              matchingClassIds.add(cid);
+            }
+          });
+        }
+      } catch {}
+    }
+
+    const ops: Promise<any>[] = [];
+
+    // 1. RTDB full teacher data wipe
+    if (database) {
+      for (const id of candidateIds) {
+        ops.push(
+          remove(ref(database, `teachers/${id}`)).catch(() => {}),
+          remove(ref(database, `teacherSignups/${id}`)).catch(() => {}),
+          remove(ref(database, `users/${id}`)).catch(() => {}),
+          remove(ref(database, `schools/${cleanCode}/teachers/${id}`)).catch(() => {}),
+          remove(ref(database, `schools/${cleanCode}/teacherSignups/${id}`)).catch(() => {}),
+          remove(ref(database, `schools/${cleanCode}/timetablePrefs/${id}`)).catch(() => {})
+        );
+      }
+      if (emailKey) {
+        ops.push(
+          remove(ref(database, `email_accounts/${emailKey}`)).catch(() => {}),
+          remove(ref(database, `gmail/${emailKey}`)).catch(() => {}),
+          remove(ref(database, `schools/${cleanCode}/gmail/${emailKey}`)).catch(() => {}),
+          remove(ref(database, `teacher_credentials/${emailKey}`)).catch(() => {})
+        );
+      }
+      if (cleanEmail) {
+        ops.push(
+          get(ref(database, `schools/${cleanCode}/teachers`)).then(snap => {
+            if (snap.exists()) {
+              snap.forEach(ch => {
+                const v = ch.val();
+                const em = (v?.email || v?.gmail || '').trim().toLowerCase();
+                if (em === cleanEmail && ch.key) {
+                  remove(ref(database, `schools/${cleanCode}/teachers/${ch.key}`)).catch(() => {});
+                }
+              });
+            }
+          }).catch(() => {}),
+          get(ref(database, `schools/${cleanCode}/teacherSignups`)).then(snap => {
+            if (snap.exists()) {
+              snap.forEach(ch => {
+                const v = ch.val();
+                const em = (v?.email || v?.gmail || '').trim().toLowerCase();
+                if (em === cleanEmail && ch.key) {
+                  remove(ref(database, `schools/${cleanCode}/teacherSignups/${ch.key}`)).catch(() => {});
+                }
+              });
+            }
+          }).catch(() => {})
+        );
+      }
+      matchingClassIds.forEach(cid => {
+        ops.push(remove(ref(database, `schools/${cleanCode}/classes/${cid}`)).catch(() => {}));
+      });
+      ops.push(
+        get(ref(database, `schools/${cleanCode}/timetables`)).then(snap => {
+          if (snap.exists()) {
+            snap.forEach(ch => {
+              const v = ch.val();
+              if (v && candidateIds.includes(v.teacherId) && ch.key) {
+                remove(ref(database, `schools/${cleanCode}/timetables/${ch.key}`)).catch(() => {});
+              }
+            });
+          }
+        }).catch(() => {}),
+        get(ref(database, `schools/${cleanCode}/activities`)).then(snap => {
+          if (snap.exists()) {
+            snap.forEach(ch => {
+              const v = ch.val();
+              if (v && (candidateIds.includes(v.teacherId) || (cleanEmail && String(v.teacherId || '').toLowerCase() === cleanEmail)) && ch.key) {
+                remove(ref(database, `schools/${cleanCode}/activities/${ch.key}`)).catch(() => {});
+              }
+            });
+          }
+        }).catch(() => {})
+      );
+    }
+
+    // 2. Firestore full teacher data wipe
+    if (firestore) {
+      for (const id of candidateIds) {
+        ops.push(
+          fsDeleteDoc(fsDoc(firestore, `teachers/${id}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `teacherSignups/${id}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `users/${id}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/teachers/${id}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/teacherSignups/${id}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/timetablePrefs/${id}`)).catch(() => {})
+        );
+      }
+
+      if (emailKey) {
+        ops.push(
+          fsDeleteDoc(fsDoc(firestore, `email_accounts/${emailKey}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `gmail/${emailKey}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/gmail/${emailKey}`)).catch(() => {}),
+          fsDeleteDoc(fsDoc(firestore, `teacher_credentials/${emailKey}`)).catch(() => {})
+        );
+      }
+
+      if (cleanEmail) {
+        const cleanByEmailQuery = async (colPath: string) => {
+          try {
+            const snap = await fsGetDocs(fsQuery(fsCollection(firestore!, colPath), fsWhere('email', '==', cleanEmail)));
+            await Promise.allSettled(snap.docs.map((d: any) => fsDeleteDoc(d.ref).catch(() => {})));
+          } catch {}
+        };
+        ops.push(
+          cleanByEmailQuery('teachers'),
+          cleanByEmailQuery('teacherSignups'),
+          cleanByEmailQuery(`schools/${cleanCode}/teachers`),
+          cleanByEmailQuery(`schools/${cleanCode}/teacherSignups`)
+        );
+      }
+
+      // Delete every owned class & its subcollections (students, attendance, exams, examMarks)
+      matchingClassIds.forEach(cid => {
+        const subNames = ['students', 'attendance', 'exams', 'examMarks'];
+        subNames.forEach(sub => {
+          ops.push(
+            fsGetDocs(fsQuery(fsCollection(firestore!, `schools/${cleanCode}/classes/${cid}/${sub}`), fsWhere('schoolCode', '==', cleanCode)))
+              .then(snap => Promise.allSettled(snap.docs.map((d: any) => fsDeleteDoc(d.ref).catch(() => {}))))
+              .catch(() => {})
+          );
+        });
+        ops.push(fsDeleteDoc(fsDoc(firestore!, `schools/${cleanCode}/classes/${cid}`)).catch(() => {}));
+      });
+
+      // Delete school-level students owned by this teacher or in deleted classes
+      ops.push(
+        fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/students`), fsWhere('schoolCode', '==', cleanCode)))
+          .then(snap => {
+            const delOps: Promise<any>[] = [];
+            snap.forEach((d: any) => {
+              const st = d.data();
+              if (
+                st &&
+                (matchingClassIds.has(st.classId) ||
+                  candidateIds.includes(st.teacherId) ||
+                  candidateIds.includes(st.teacherUid))
+              ) {
+                delOps.push(fsDeleteDoc(d.ref).catch(() => {}));
+              }
+            });
+            return Promise.allSettled(delOps);
+          })
+          .catch(() => {}),
+        fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/timetables`), fsWhere('schoolCode', '==', cleanCode)))
+          .then(snap => {
+            const delOps: Promise<any>[] = [];
+            snap.forEach((d: any) => {
+              const sl = d.data();
+              if (sl && (candidateIds.includes(sl.teacherId) || matchingClassIds.has(sl.classId))) {
+                delOps.push(fsDeleteDoc(d.ref).catch(() => {}));
+              }
+            });
+            return Promise.allSettled(delOps);
+          })
+          .catch(() => {}),
+        fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/timetablePrefs`), fsWhere('schoolCode', '==', cleanCode)))
+          .then(snap => {
+            const delOps: Promise<any>[] = [];
+            snap.forEach((d: any) => {
+              const p = d.data();
+              if (p && (candidateIds.includes(d.id) || candidateIds.includes(p.ownerUid) || candidateIds.includes(p.teacherId))) {
+                delOps.push(fsDeleteDoc(d.ref).catch(() => {}));
+              }
+            });
+            return Promise.allSettled(delOps);
+          })
+          .catch(() => {}),
+        fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/reminders`), fsWhere('schoolCode', '==', cleanCode)))
+          .then(snap => {
+            const delOps: Promise<any>[] = [];
+            snap.forEach((d: any) => {
+              const r = d.data();
+              if (r && candidateIds.includes(r.ownerUid)) {
+                delOps.push(fsDeleteDoc(d.ref).catch(() => {}));
+              }
+            });
+            return Promise.allSettled(delOps);
+          })
+          .catch(() => {}),
+        fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/activities`), fsWhere('schoolCode', '==', cleanCode)))
+          .then(snap => {
+            const delOps: Promise<any>[] = [];
+            snap.forEach((d: any) => {
+              const a = d.data();
+              if (a && (candidateIds.includes(a.teacherId) || (cleanEmail && String(a.teacherId || '').toLowerCase() === cleanEmail))) {
+                delOps.push(fsDeleteDoc(d.ref).catch(() => {}));
+              }
+            });
+            return Promise.allSettled(delOps);
+          })
+          .catch(() => {})
+      );
+    }
+
+    await Promise.race([
+      Promise.allSettled(ops),
+      new Promise<void>(resolve => setTimeout(resolve, 6000))
+    ]);
+  }
+
   public async temporaryDeleteTeacherFromSchool(
     schoolCode: string,
     teacherId: string,
@@ -2406,97 +2865,50 @@ class CloudSyncManager {
     if (!schoolCode || !teacherId) return false;
     const cleanCode = this.sanitizeSchoolCode(schoolCode);
     const cleanEmail = (teacherEmail || '').trim().toLowerCase();
+    const effectiveUid = (teacherUid || teacherId).trim();
+    const deletedAtIso = new Date().toISOString();
 
-    // Track temporary delete in local storage
+    // Track temporary delete locally on admin device so teacher immediately leaves active lists
     StorageService.addTemporarilyDeletedTeacherId(teacherId, cleanEmail);
-    if (teacherUid) StorageService.addTemporarilyDeletedTeacherId(teacherUid);
+    if (effectiveUid && effectiveUid !== teacherId) StorageService.addTemporarilyDeletedTeacherId(effectiveUid);
 
+    // Clear all classroom, student, attendance, exam, timetable, profile, and account data for fresh re-entry
+    await this.deleteAllTeacherOwnedData(cleanCode, teacherId, cleanEmail, teacherUid);
+
+    // Record live temporary deletion markers (strictly keeping valid schema keys for Firestore rules)
     if (database) {
       try {
-        // Retrieve existing teacher profile so we can store it in temporarilyDeletedTeachers for seamless re-entry
-        let teacherProfile: any = null;
-        const snap = await get(ref(database, `schools/${cleanCode}/teachers/${teacherId}`)).catch(() => null);
-        if (snap && snap.exists()) {
-          teacherProfile = snap.val();
-        }
-        if (!teacherProfile && teacherUid) {
-          const snapUid = await get(ref(database, `schools/${cleanCode}/teachers/${teacherUid}`)).catch(() => null);
-          if (snapUid && snapUid.exists()) {
-            teacherProfile = snapUid.val();
-          }
-        }
-        if (!teacherProfile && cleanEmail) {
-          const allSnap = await get(ref(database, `schools/${cleanCode}/teachers`)).catch(() => null);
-          if (allSnap && allSnap.exists()) {
-            allSnap.forEach(child => {
-              const val = child.val();
-              if (val && ((val.email && val.email.toLowerCase() === cleanEmail) || (val.gmail && val.gmail.toLowerCase() === cleanEmail))) {
-                teacherProfile = val;
-              }
-            });
-          }
-        }
-
-        const effectiveUid = teacherProfile?.uid || teacherUid || teacherId;
-        const recordToSave = teacherProfile ? {
-          ...teacherProfile,
-          id: effectiveUid,
-          uid: effectiveUid,
-          email: cleanEmail || teacherProfile.email || teacherProfile.gmail || '',
-          gmail: cleanEmail || teacherProfile.gmail || teacherProfile.email || '',
-          temporarilyDeleted: true,
-          status: 'temporary_deleted',
-          deletedAt: new Date().toISOString()
-        } : {
+        const rtdbMarker = {
           id: effectiveUid,
           uid: effectiveUid,
           email: cleanEmail,
           gmail: cleanEmail,
           temporarilyDeleted: true,
           status: 'temporary_deleted',
-          deletedAt: new Date().toISOString()
+          deletedAt: deletedAtIso
         };
-
-        // Store full profile in temporarilyDeletedTeachers in RTDB
-        await set(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveUid}`), recordToSave);
+        await set(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveUid}`), rtdbMarker).catch(() => {});
         if (teacherId !== effectiveUid) {
-          await set(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${teacherId}`), recordToSave).catch(() => {});
-        }
-
-        // Remove from active teachers in RTDB
-        await remove(ref(database, `schools/${cleanCode}/teachers/${teacherId}`)).catch(() => {});
-        if (effectiveUid !== teacherId) {
-          await remove(ref(database, `schools/${cleanCode}/teachers/${effectiveUid}`)).catch(() => {});
-        }
-        if (cleanEmail) {
-          const allSnap = await get(ref(database, `schools/${cleanCode}/teachers`)).catch(() => null);
-          if (allSnap && allSnap.exists()) {
-            allSnap.forEach(child => {
-              const val = child.val();
-              if (val && ((val.email && val.email.toLowerCase() === cleanEmail) || (val.gmail && val.gmail.toLowerCase() === cleanEmail))) {
-                remove(ref(database, `schools/${cleanCode}/teachers/${child.key}`)).catch(() => {});
-              }
-            });
-          }
+          await set(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${teacherId}`), rtdbMarker).catch(() => {});
         }
       } catch (err) {
-        console.warn('Error temporarily deleting teacher in RTDB:', err);
+        console.warn('Error writing temporary delete marker in RTDB:', err);
       }
     }
 
     if (firestore) {
       try {
-        const effectiveUid = teacherUid || teacherId;
-        const teacherDocRef = fsDoc(firestore, `schools/${cleanCode}/teachers/${effectiveUid}`);
-        await fsDeleteDoc(teacherDocRef).catch(() => {});
-        const tempDeletedDocRef = fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveUid}`);
-        await fsSetDoc(tempDeletedDocRef, {
+        const fsMarker = {
           id: effectiveUid,
           uid: effectiveUid,
           email: cleanEmail,
           temporarilyDeleted: true,
-          deletedAt: new Date().toISOString()
-        }, { merge: true }).catch(() => {});
+          deletedAt: deletedAtIso
+        };
+        await fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveUid}`), fsMarker, { merge: true }).catch(() => {});
+        if (teacherId !== effectiveUid) {
+          await fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${teacherId}`), fsMarker, { merge: true }).catch(() => {});
+        }
       } catch (fsErr) {
         console.warn('Firestore temporaryDeleteTeacherFromSchool warning:', fsErr);
       }
@@ -2560,6 +2972,15 @@ class CloudSyncManager {
             return true;
           }
         }
+        if (cleanEmail) {
+          const sanitizedEmail = this.sanitizeEmailKey(cleanEmail);
+          const emailDocRef = fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeacherEmails/${sanitizedEmail}`);
+          const emailDocSnap = await fsGetDoc(emailDocRef).catch(() => null);
+          if (emailDocSnap && emailDocSnap.exists() && emailDocSnap.data()?.permanentlyDeleted === true) {
+            StorageService.addPermanentlyDeletedTeacherId(cleanUid, cleanEmail);
+            return true;
+          }
+        }
       } catch (e) {
         console.warn('Firestore perm delete check note:', e);
       }
@@ -2575,7 +2996,8 @@ class CloudSyncManager {
 
     const PRE_AUTHORIZED = new Set([
       'gelwin72@gmail.com',
-      'joicegeorge1910@gmail.com'
+      'joicegeorge1910@gmail.com',
+      'lincythomas1911@gmail.com'
     ]);
     if (PRE_AUTHORIZED.has(cleanEmail)) return true;
 
@@ -2607,54 +3029,32 @@ class CloudSyncManager {
     const cleanCode = this.sanitizeSchoolCode(schoolCode);
     const cleanEmail = (teacherEmail || '').trim().toLowerCase();
     const sanitizedEmail = cleanEmail ? this.sanitizeEmailKey(cleanEmail) : '';
-    const effectiveUid = teacherUid || teacherId;
+    const effectiveUid = (teacherUid || teacherId).trim();
+    const deletedAtIso = new Date().toISOString();
 
     // Track permanent delete in local storage for teacher membership
     StorageService.addPermanentlyDeletedTeacherId(teacherId, cleanEmail);
-    if (teacherUid) StorageService.addPermanentlyDeletedTeacherId(teacherUid);
+    if (effectiveUid && effectiveUid !== teacherId) StorageService.addPermanentlyDeletedTeacherId(effectiveUid);
+
+    // Wipe all teacher-owned classrooms, students, attendance, exams, marks, timetables, reminders, and profile docs
+    await this.deleteAllTeacherOwnedData(cleanCode, teacherId, cleanEmail, teacherUid);
 
     if (database) {
       try {
-        // Remove from active teachers in RTDB
-        await remove(ref(database, `teachers/${teacherId}`)).catch(() => {});
-        if (effectiveUid !== teacherId) {
-          await remove(ref(database, `teachers/${effectiveUid}`)).catch(() => {});
-        }
-
-        await remove(ref(database, `schools/${cleanCode}/teachers/${teacherId}`)).catch(() => {});
-        if (effectiveUid !== teacherId) {
-          await remove(ref(database, `schools/${cleanCode}/teachers/${effectiveUid}`)).catch(() => {});
-        }
-
-        // Clean any matches by email in schools/{cleanCode}/teachers
-        if (cleanEmail) {
-          const allSnap = await get(ref(database, `schools/${cleanCode}/teachers`)).catch(() => null);
-          if (allSnap && allSnap.exists()) {
-            allSnap.forEach(child => {
-              const val = child.val();
-              if (val && ((val.email && val.email.toLowerCase() === cleanEmail) || (val.gmail && val.gmail.toLowerCase() === cleanEmail))) {
-                remove(ref(database, `schools/${cleanCode}/teachers/${child.key}`)).catch(() => {});
-              }
-            });
-          }
-        }
-
-        // Remove from temporarily deleted teachers
         await remove(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${teacherId}`)).catch(() => {});
         if (effectiveUid !== teacherId) {
           await remove(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveUid}`)).catch(() => {});
         }
 
-        // Record permanent deletion
-        const permRecord = { permanentlyDeleted: true, email: cleanEmail, deletedAt: new Date().toISOString() };
-        await set(ref(database, `schools/${cleanCode}/permanentlyDeletedTeachers/${teacherId}`), permRecord);
+        const permRecord = { id: effectiveUid, uid: effectiveUid, permanentlyDeleted: true, email: cleanEmail, deletedAt: deletedAtIso };
+        await set(ref(database, `schools/${cleanCode}/permanentlyDeletedTeachers/${teacherId}`), permRecord).catch(() => {});
         if (effectiveUid !== teacherId) {
-          await set(ref(database, `schools/${cleanCode}/permanentlyDeletedTeachers/${effectiveUid}`), permRecord);
+          await set(ref(database, `schools/${cleanCode}/permanentlyDeletedTeachers/${effectiveUid}`), permRecord).catch(() => {});
         }
 
         if (sanitizedEmail) {
           const deletedEmailRef = ref(database, `schools/${cleanCode}/permanentlyDeletedTeacherEmails/${sanitizedEmail}`);
-          await set(deletedEmailRef, { permanentlyDeleted: true, uid: effectiveUid, deletedAt: new Date().toISOString() });
+          await set(deletedEmailRef, { id: effectiveUid, uid: effectiveUid, email: cleanEmail, permanentlyDeleted: true, deletedAt: deletedAtIso }).catch(() => {});
         }
       } catch (err) {
         console.warn('Error permanently deleting teacher from RTDB:', err);
@@ -2663,16 +3063,29 @@ class CloudSyncManager {
 
     if (firestore) {
       try {
-        const teacherDocRef = fsDoc(firestore, `schools/${cleanCode}/teachers/${effectiveUid}`);
-        await fsDeleteDoc(teacherDocRef).catch(() => {});
-        const permDeletedDocRef = fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeachers/${effectiveUid}`);
-        await fsSetDoc(permDeletedDocRef, {
+        await fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${effectiveUid}`)).catch(() => {});
+        if (teacherId !== effectiveUid) {
+          await fsDeleteDoc(fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${teacherId}`)).catch(() => {});
+        }
+
+        const permMarker = {
           id: effectiveUid,
           uid: effectiveUid,
           email: cleanEmail,
           permanentlyDeleted: true,
-          deletedAt: new Date().toISOString()
-        }, { merge: true }).catch(() => {});
+          deletedAt: deletedAtIso
+        };
+        await fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeachers/${effectiveUid}`), permMarker, { merge: true }).catch(() => {});
+        if (teacherId !== effectiveUid) {
+          await fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeachers/${teacherId}`), permMarker, { merge: true }).catch(() => {});
+        }
+        if (sanitizedEmail) {
+          await fsSetDoc(
+            fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeacherEmails/${sanitizedEmail}`),
+            permMarker,
+            { merge: true }
+          ).catch(() => {});
+        }
       } catch (fsErr) {
         console.warn('Firestore permanentDeleteTeacherFromSchool warning:', fsErr);
       }
@@ -2875,7 +3288,7 @@ class CloudSyncManager {
     let unsubFs: (() => void) | null = null;
     if (firestore) {
       try {
-        const colRef = fsCollection(firestore, `schools/${cleanCode}/classes`);
+        const colRef = fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes`), fsWhere('schoolCode', '==', cleanCode));
         unsubFs = fsOnSnapshot(colRef, (snapshot) => {
           const list: ClassItem[] = [];
           snapshot.forEach((d: any) => {
@@ -3285,10 +3698,10 @@ class CloudSyncManager {
         );
       }
 
-      // Firestore school classes query
+      // Firestore school classes query (filtered by schoolCode per tenant list rules)
       if (firestore && cleanSchool) {
         schoolLookups.push(
-          fsGetDocs(fsCollection(firestore, `schools/${cleanSchool}/classes`))
+          fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanSchool}/classes`), fsWhere('schoolCode', '==', cleanSchool)))
             .then(fsDocs => {
               fsDocs.forEach((d: any) => {
                 const val = d.data();
@@ -3362,136 +3775,305 @@ class CloudSyncManager {
         }
       });
 
-      // Restore students if cloud had them and local has none
-      Object.entries(retrievedStudentsMap).forEach(([cid, studs]) => {
-        const localStuds = StorageService.getStudents(cid);
-        if (localStuds.length === 0 && studs.length > 0) {
-          StorageService.saveStudents(studs, cid);
-          const c = allClassMap.get(cid);
-          if (c) {
-            c.classStrength = studs.length;
+      this.isApplyingRemoteUpdate = true;
+      setStorageMutationSilenced(true);
+      try {
+        // Restore embedded students if cloud had them
+        Object.entries(retrievedStudentsMap).forEach(([cid, studs]) => {
+          const localStuds = StorageService.getStudents(cid);
+          if (studs.length > 0) {
+            const merged = this.synthesizeStudentLists(localStuds, studs);
+            StorageService.saveStudents(merged, cid);
+            const c = allClassMap.get(cid);
+            if (c) {
+              c.classStrength = merged.length;
+            }
           }
-        }
-      });
+        });
 
-      // Partition classes into this teacher's classes and others
-      const mergedList = Array.from(allClassMap.values());
-      const teacherClassesList: ClassItem[] = [];
-      const otherClassesList: ClassItem[] = [];
+        // Partition classes into this teacher's classes and others
+        const mergedList = Array.from(allClassMap.values());
+        const teacherClassesList: ClassItem[] = [];
+        const otherClassesList: ClassItem[] = [];
 
-      mergedList.forEach(c => {
-        const cUid = c.teacherUid || c.teacherId || c.createdByTeacherId || '';
-        const cEmail = (c.createdByTeacherEmail || '').trim().toLowerCase();
-        const isTeacherOwner = (
-          (cleanUid && cUid === cleanUid) ||
-          (cleanEmail && cEmail === cleanEmail) ||
-          Boolean(foundBundle?.classesCatalog?.some(bc => bc.id === c.id)) ||
-          (mergedList.length === 1 && !cUid && !cEmail)
-        );
-
-        if (isTeacherOwner) {
-          c.teacherUid = cleanUid || c.teacherUid;
-          c.teacherId = cleanUid || c.teacherId;
-          c.createdByTeacherEmail = cleanEmail || c.createdByTeacherEmail;
-          teacherClassesList.push(c);
-        } else {
-          otherClassesList.push(c);
-        }
-      });
-
-      // Deduplicate teacherClassesList by normalized standard + section + stream
-      const dedupedTeacherClasses: ClassItem[] = [];
-      const seenTeacherClassKeys = new Set<string>();
-
-      // Sort by creation date ascending (original class first)
-      teacherClassesList.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
-
-      for (const tc of teacherClassesList) {
-        const key = `${(tc.standard || '').trim().toLowerCase()}::${(tc.section || '').trim().toLowerCase()}::${(tc.stream || '').trim().toLowerCase()}`;
-        if (!seenTeacherClassKeys.has(key)) {
-          seenTeacherClassKeys.add(key);
-          dedupedTeacherClasses.push(tc);
-        } else {
-          // If a duplicate copy existed, preserve students/data
-          const canonical = dedupedTeacherClasses.find(c =>
-            `${(c.standard || '').trim().toLowerCase()}::${(c.section || '').trim().toLowerCase()}::${(c.stream || '').trim().toLowerCase()}` === key
+        mergedList.forEach(c => {
+          const cUid = c.teacherUid || c.teacherId || c.createdByTeacherId || '';
+          const cEmail = (c.createdByTeacherEmail || '').trim().toLowerCase();
+          const isTeacherOwner = (
+            (cleanUid && cUid === cleanUid) ||
+            (cleanEmail && cEmail === cleanEmail) ||
+            Boolean(foundBundle?.classesCatalog?.some(bc => bc.id === c.id)) ||
+            (mergedList.length === 1 && !cUid && !cEmail)
           );
-          if (canonical) {
-            const canonicalStuds = StorageService.getStudents(canonical.id);
-            const dupStuds = StorageService.getStudents(tc.id);
-            if (canonicalStuds.length === 0 && dupStuds.length > 0) {
-              StorageService.saveStudents(dupStuds, canonical.id);
-              canonical.classStrength = dupStuds.length;
+
+          if (isTeacherOwner) {
+            c.teacherUid = cleanUid || c.teacherUid;
+            c.teacherId = cleanUid || c.teacherId;
+            c.createdByTeacherEmail = cleanEmail || c.createdByTeacherEmail;
+            teacherClassesList.push(c);
+          } else {
+            otherClassesList.push(c);
+          }
+        });
+
+        // Deduplicate teacherClassesList by normalized standard + section + stream
+        const dedupedTeacherClasses: ClassItem[] = [];
+        const seenTeacherClassKeys = new Set<string>();
+
+        // Sort by creation date ascending (original class first)
+        teacherClassesList.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+
+        for (const tc of teacherClassesList) {
+          const key = `${(tc.standard || '').trim().toLowerCase()}::${(tc.section || '').trim().toLowerCase()}::${(tc.stream || '').trim().toLowerCase()}`;
+          if (!seenTeacherClassKeys.has(key)) {
+            seenTeacherClassKeys.add(key);
+            dedupedTeacherClasses.push(tc);
+          } else {
+            const canonical = dedupedTeacherClasses.find(c =>
+              `${(c.standard || '').trim().toLowerCase()}::${(c.section || '').trim().toLowerCase()}::${(c.stream || '').trim().toLowerCase()}` === key
+            );
+            if (canonical) {
+              const canonicalStuds = StorageService.getStudents(canonical.id);
+              const dupStuds = StorageService.getStudents(tc.id);
+              if (canonicalStuds.length === 0 && dupStuds.length > 0) {
+                StorageService.saveStudents(dupStuds, canonical.id);
+                canonical.classStrength = dupStuds.length;
+              }
             }
           }
         }
-      }
 
-      // If no teacher classes found yet, but signup metadata existed, create and associate the original classroom
-      if (dedupedTeacherClasses.length === 0 && signupClassMeta && signupClassMeta.standard && signupClassMeta.section) {
-        const fallbackClassId = `class-${cleanUid.substring(0, 8) || Date.now()}`;
-        const newClass: ClassItem = {
-          id: fallbackClassId,
-          className: signupClassMeta.className || `${signupClassMeta.standard} ${signupClassMeta.stream || ''} ${signupClassMeta.section}`.trim(),
-          standard: signupClassMeta.standard,
-          stream: signupClassMeta.stream || '',
-          section: signupClassMeta.section,
-          academicYear: signupClassMeta.academicYear || '2026-2027',
-          classStrength: 0,
-          teacherId: cleanUid,
-          teacherUid: cleanUid,
-          teacherName: '',
-          schoolCode: cleanSchool,
-          isTeacherCreated: true,
-          createdByTeacherId: cleanUid,
-          createdByTeacherEmail: cleanEmail,
-          createdAt: new Date().toISOString()
-        };
-        dedupedTeacherClasses.push(newClass);
-        StorageService.addNewClass(newClass, []);
-        this.saveClassToSchool(cleanSchool, newClass, []).catch(() => {});
-      }
+        // If no teacher classes found yet, but signup metadata existed, create and associate the original classroom
+        if (dedupedTeacherClasses.length === 0 && signupClassMeta && signupClassMeta.standard && signupClassMeta.section) {
+          const fallbackClassId = `class-${cleanUid.substring(0, 8) || Date.now()}`;
+          const newClass: ClassItem = {
+            id: fallbackClassId,
+            className: signupClassMeta.className || `${signupClassMeta.standard} ${signupClassMeta.stream || ''} ${signupClassMeta.section}`.trim(),
+            standard: signupClassMeta.standard,
+            stream: signupClassMeta.stream || '',
+            section: signupClassMeta.section,
+            academicYear: signupClassMeta.academicYear || '2026-2027',
+            classStrength: 0,
+            teacherId: cleanUid,
+            teacherUid: cleanUid,
+            teacherName: '',
+            schoolCode: cleanSchool,
+            isTeacherCreated: true,
+            createdByTeacherId: cleanUid,
+            createdByTeacherEmail: cleanEmail,
+            createdAt: new Date().toISOString()
+          };
+          dedupedTeacherClasses.push(newClass);
+          StorageService.addNewClass(newClass, []);
+          this.saveClassToSchool(cleanSchool, newClass, []).catch(() => {});
+        }
 
-      // If still empty but other classes exist and only 1 exists, adopt it
-      if (dedupedTeacherClasses.length === 0 && otherClassesList.length === 1) {
-        const singleClass = otherClassesList.shift()!;
-        singleClass.teacherUid = cleanUid;
-        singleClass.teacherId = cleanUid;
-        singleClass.createdByTeacherEmail = cleanEmail;
-        dedupedTeacherClasses.push(singleClass);
-      }
+        // If still empty but other classes exist and only 1 exists, adopt it
+        if (dedupedTeacherClasses.length === 0 && otherClassesList.length === 1) {
+          const singleClass = otherClassesList.shift()!;
+          singleClass.teacherUid = cleanUid;
+          singleClass.teacherId = cleanUid;
+          singleClass.createdByTeacherEmail = cleanEmail;
+          dedupedTeacherClasses.push(singleClass);
+        }
 
-      // Combine back with other classes
-      const finalAllClasses = [...otherClassesList, ...dedupedTeacherClasses];
-      StorageService.saveClassesList(finalAllClasses);
+        // 3b. Fetch subcollections (students, attendance, exams, examMarks) & school-level teacher items
+        const effectiveSchool =
+          cleanSchool ||
+          this.sanitizeSchoolCode(
+            dedupedTeacherClasses[0]?.schoolCode ||
+            foundBundle?.schoolProfile?.schoolCode ||
+            StorageService.getSchoolProfile().schoolCode,
+            ''
+          );
 
-      // Select the primary classroom for this teacher
-      const primaryClass = dedupedTeacherClasses[0];
-      if (primaryClass) {
-        StorageService.setActiveClassId(primaryClass.id);
-        StorageService.saveClassInfo({
-          id: primaryClass.id,
-          standard: primaryClass.standard,
-          stream: primaryClass.stream,
-          section: primaryClass.section,
-          className: primaryClass.className,
-          academicYear: primaryClass.academicYear,
-          classStrength: primaryClass.classStrength
-        }, primaryClass.id);
+        if (effectiveSchool && (firestore || database)) {
+          const subLookups: Promise<any>[] = [];
+
+          for (const cls of dedupedTeacherClasses) {
+            const cid = cls.id;
+            const fsStuds: Student[] = [];
+            const rtStuds: Student[] = [];
+            const fsAtts: AttendanceRecord[] = [];
+            const rtAtts: AttendanceRecord[] = [];
+            const fsExms: Exam[] = [];
+            const rtExms: Exam[] = [];
+            const fsMarks: Record<string, ExamMarksRecord> = {};
+            const rtMarks: Record<string, ExamMarksRecord> = {};
+
+            const classPromises: Promise<any>[] = [];
+            if (firestore) {
+              classPromises.push(
+                fsGetDocs(fsQuery(fsCollection(firestore, `schools/${effectiveSchool}/classes/${cid}/students`), fsWhere('schoolCode', '==', effectiveSchool)))
+                  .then(snap => snap.forEach((d: any) => { const v = d.data(); if (v) fsStuds.push({ ...v, id: v.id || d.id }); }))
+                  .catch(() => null),
+                fsGetDocs(fsQuery(fsCollection(firestore, `schools/${effectiveSchool}/classes/${cid}/attendance`), fsWhere('schoolCode', '==', effectiveSchool)))
+                  .then(snap => snap.forEach((d: any) => { const v = d.data(); if (v) fsAtts.push({ ...v, id: v.id || d.id }); }))
+                  .catch(() => null),
+                fsGetDocs(fsQuery(fsCollection(firestore, `schools/${effectiveSchool}/classes/${cid}/exams`), fsWhere('schoolCode', '==', effectiveSchool)))
+                  .then(snap => snap.forEach((d: any) => { const v = d.data(); if (v) fsExms.push({ ...v, id: v.id || d.id }); }))
+                  .catch(() => null),
+                fsGetDocs(fsQuery(fsCollection(firestore, `schools/${effectiveSchool}/classes/${cid}/examMarks`), fsWhere('schoolCode', '==', effectiveSchool)))
+                  .then(snap => snap.forEach((d: any) => {
+                    const v = d.data() as ExamMarksRecord;
+                    if (v) {
+                      const exId = v.examId || d.id;
+                      fsMarks[exId] = { ...v, examId: exId };
+                    }
+                  }))
+                  .catch(() => null)
+              );
+            }
+            if (database) {
+              classPromises.push(
+                get(ref(database, `schools/${effectiveSchool}/classes/${cid}/attendance`))
+                  .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v) rtAtts.push({ ...v, id: v.id || ch.key }); }); })
+                  .catch(() => null),
+                get(ref(database, `schools/${effectiveSchool}/classes/${cid}/exams`))
+                  .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v) rtExms.push({ ...v, id: v.id || ch.key }); }); })
+                  .catch(() => null),
+                get(ref(database, `schools/${effectiveSchool}/classes/${cid}/examMarks`))
+                  .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v) { const exId = v.examId || ch.key || ''; if (exId) rtMarks[exId] = { ...v, examId: exId }; } }); })
+                  .catch(() => null)
+              );
+            }
+
+            subLookups.push(
+              Promise.allSettled(classPromises).then(() => {
+                const remoteStuds = this.synthesizeStudentLists(rtStuds, fsStuds);
+                if (remoteStuds.length > 0) {
+                  const mergedStuds = this.synthesizeStudentLists(StorageService.getStudents(cid), remoteStuds);
+                  StorageService.saveStudents(mergedStuds, cid);
+                  cls.classStrength = mergedStuds.length;
+                }
+                const remoteAtts = this.synthesizeAttendanceRecords(rtAtts, fsAtts);
+                if (remoteAtts.length > 0) {
+                  const mergedAtts = this.synthesizeAttendanceRecords(StorageService.getAttendance(cid), remoteAtts);
+                  StorageService.saveAttendance(mergedAtts, cid);
+                }
+                const remoteExms = this.synthesizeExamLists(rtExms, fsExms);
+                if (remoteExms.length > 0) {
+                  const mergedExms = this.synthesizeExamLists(StorageService.getExams(cid), remoteExms);
+                  StorageService.saveExams(mergedExms, cid);
+                }
+                const remoteMarks = this.synthesizeExamMarksMap(rtMarks, fsMarks);
+                if (Object.keys(remoteMarks).length > 0) {
+                  const mergedMarks = this.synthesizeExamMarksMap(StorageService.getExamMarksMap(cid), remoteMarks);
+                  StorageService.saveExamMarksMap(mergedMarks, cid);
+                }
+              })
+            );
+          }
+
+          // Timetables, TimetablePrefs, Reminders, SchoolProfile for this school
+          if (firestore) {
+            subLookups.push(
+              fsGetDocs(fsQuery(fsCollection(firestore, `schools/${effectiveSchool}/timetables`), fsWhere('schoolCode', '==', effectiveSchool)))
+                .then(snap => {
+                  const remoteSlots: TimetableSlot[] = [];
+                  snap.forEach((d: any) => {
+                    const v = d.data() as TimetableSlot;
+                    if (v) remoteSlots.push({ ...v, id: v.id || d.id });
+                  });
+                  if (remoteSlots.length > 0) {
+                    const merged = this.synthesizeTimetableSlots(StorageService.getTimetables(), remoteSlots);
+                    StorageService.saveTimetables(merged);
+                  }
+                })
+                .catch(() => null),
+              fsGetDoc(fsDoc(firestore, `schools/${effectiveSchool}/timetablePrefs/${cleanUid || 'config'}`))
+                .then(async snap => {
+                  const fallbackSnap = !snap.exists()
+                    ? await fsGetDoc(fsDoc(firestore, `schools/${effectiveSchool}/timetablePrefs/config`)).catch(() => null)
+                    : null;
+                  const targetSnap = snap.exists() ? snap : fallbackSnap;
+                  if (targetSnap && targetSnap.exists()) {
+                    const prefData = targetSnap.data() as any;
+                    if (typeof prefData?.includeSaturday === 'boolean') {
+                      StorageService.setSaturdayIncluded(prefData.includeSaturday, effectiveSchool, cleanUid);
+                    }
+                    if (Array.isArray(prefData?.periodTimings) && prefData.periodTimings.length > 0) {
+                      StorageService.savePeriodTimings(prefData.periodTimings, effectiveSchool, cleanUid);
+                    }
+                  }
+                })
+                .catch(() => null),
+              fsGetDocs(fsQuery(fsCollection(firestore, `schools/${effectiveSchool}/reminders`), fsWhere('schoolCode', '==', effectiveSchool)))
+                .then(snap => {
+                  const remoteRems: Reminder[] = [];
+                  snap.forEach((d: any) => {
+                    const v = d.data() as any;
+                    if (v && (!v.ownerUid || !cleanUid || v.ownerUid === cleanUid)) {
+                      remoteRems.push({ ...v, id: v.id || d.id });
+                    }
+                  });
+                  if (remoteRems.length > 0) {
+                    const mergedRems = this.synthesizeRemindersList(StorageService.getReminders(), remoteRems);
+                    StorageService.saveReminders(mergedRems);
+                  }
+                })
+                .catch(() => null),
+              fsGetDoc(fsDoc(firestore, `schools/${effectiveSchool}/schoolProfile/info`))
+                .then(snap => {
+                  if (snap.exists()) {
+                    const sp = snap.data() as SchoolProfile;
+                    if (sp && sp.schoolName) {
+                      const localSp = StorageService.getSchoolProfile();
+                      StorageService.saveSchoolProfile({ ...localSp, ...sp, schoolCode: effectiveSchool });
+                    }
+                  }
+                })
+                .catch(() => null)
+            );
+          }
+
+          await Promise.race([
+            Promise.allSettled(subLookups),
+            new Promise<void>(resolve => setTimeout(resolve, 4000))
+          ]);
+        }
+
+        // Combine back with other classes
+        const finalAllClasses = [...otherClassesList, ...dedupedTeacherClasses];
+        StorageService.saveClassesList(finalAllClasses);
+
+        // Respect saved activeClassId from cloud bundle if valid, else first restored teacher class
+        const preferredActiveId = foundBundle?.activeClassId;
+        const primaryClass =
+          (preferredActiveId ? dedupedTeacherClasses.find(c => c.id === preferredActiveId) : undefined) ||
+          dedupedTeacherClasses[0];
+
+        if (primaryClass) {
+          StorageService.setActiveClassId(primaryClass.id);
+          StorageService.saveClassInfo({
+            id: primaryClass.id,
+            standard: primaryClass.standard,
+            stream: primaryClass.stream,
+            section: primaryClass.section,
+            className: primaryClass.className,
+            academicYear: primaryClass.academicYear,
+            classStrength: primaryClass.classStrength
+          }, primaryClass.id);
+
+          return {
+            success: true,
+            activeClassId: primaryClass.id,
+            classItem: primaryClass,
+            classes: dedupedTeacherClasses
+          };
+        }
 
         return {
-          success: true,
-          activeClassId: primaryClass.id,
-          classItem: primaryClass,
+          success: false,
+          activeClassId: StorageService.getActiveClassId(cleanUid, cleanEmail),
           classes: dedupedTeacherClasses
         };
+      } finally {
+        setTimeout(() => {
+          setStorageMutationSilenced(false);
+          this.isApplyingRemoteUpdate = false;
+        }, 100);
       }
-
-      return {
-        success: false,
-        activeClassId: StorageService.getActiveClassId(cleanUid, cleanEmail),
-        classes: dedupedTeacherClasses
-      };
     } catch (err) {
       console.warn('restoreTeacherClassroom error:', err);
       const localClasses = StorageService.getClassesList();
@@ -4027,6 +4609,17 @@ class CloudSyncManager {
     const fsRootTeachersMap = new Map<string, TeacherAccount>();
     const fsCredsTeachersMap = new Map<string, TeacherAccount>();
 
+    const permDeletedUidSet = new Set<string>();
+    const permDeletedEmailSet = new Set<string>();
+    const tempDeletedUidTs = new Map<string, number>();
+    const tempDeletedEmailTs = new Map<string, number>();
+
+    const parseTimeMs = (iso?: string): number => {
+      if (!iso) return 0;
+      const ms = new Date(iso).getTime();
+      return Number.isNaN(ms) ? 0 : ms;
+    };
+
     const normalizeRecord = (raw: any, fallbackId?: string): TeacherAccount | null => {
       if (
         !raw ||
@@ -4043,9 +4636,6 @@ class CloudSyncManager {
       const email = String(raw.email || raw.gmail || '').trim().toLowerCase();
       const name = String(raw.name || raw.fullName || '').trim();
       if (!name && !email) return null;
-
-      StorageService.removeTemporarilyDeletedTeacherId(key, email);
-      StorageService.removePermanentlyDeletedTeacherId(key, email);
 
       return {
         ...raw,
@@ -4103,7 +4693,38 @@ class CloudSyncManager {
       fsSchoolSignupsMap.forEach(upsert);
       fsSchoolTeachersMap.forEach(upsert);
 
-      const mergedList = Array.from(mergedById.values());
+      const mergedList = Array.from(mergedById.values()).filter(t => {
+        const tId = (t.id || '').trim();
+        const tUid = (t.uid || '').trim();
+        const tEmail = (t.email || t.gmail || '').trim().toLowerCase();
+        if (
+          permDeletedUidSet.has(tId) ||
+          (tUid && permDeletedUidSet.has(tUid)) ||
+          (tEmail && permDeletedEmailSet.has(tEmail)) ||
+          StorageService.isTeacherPermanentlyDeleted(tId || tUid, tEmail)
+        ) {
+          return false;
+        }
+        const delTs = Math.max(
+          tempDeletedUidTs.get(tId) || 0,
+          (tUid && tempDeletedUidTs.get(tUid)) || 0,
+          (tEmail && tempDeletedEmailTs.get(tEmail)) || 0
+        );
+        if (delTs > 0) {
+          const activeTs = Math.max(
+            parseTimeMs(t.lastActiveAt),
+            parseTimeMs(t.updatedAt),
+            parseTimeMs(t.createdAt)
+          );
+          if (activeTs <= delTs) {
+            return false;
+          }
+        } else if (StorageService.isTeacherTemporarilyDeleted(tId || tUid, tEmail)) {
+          return false;
+        }
+        return true;
+      });
+
       const localTeachers = StorageService.getTeacherAccounts();
 
       // Preserve any locally known fields not yet in cloud
@@ -4122,11 +4743,68 @@ class CloudSyncManager {
       });
 
       const otherSchoolTeachers = localTeachers.filter(lt => this.sanitizeSchoolCode(lt.schoolCode, '') !== cleanCode);
-      StorageService.saveTeacherAccounts([...otherSchoolTeachers, ...mergedList]);
+      setStorageMutationSilenced(true);
+      try {
+        StorageService.saveTeacherAccounts([...otherSchoolTeachers, ...mergedList]);
+      } finally {
+        setStorageMutationSilenced(false);
+      }
       onTeachersUpdated(mergedList);
     };
 
+    const extraUnsubs: Array<() => void> = [];
+
     if (database) {
+      try {
+        const permRtdbRef = ref(database, `schools/${cleanCode}/permanentlyDeletedTeachers`);
+        extraUnsubs.push(onValue(permRtdbRef, snap => {
+          if (snap.exists()) {
+            snap.forEach(ch => {
+              const v = ch.val();
+              if (v === true || v?.permanentlyDeleted === true) {
+                if (ch.key) permDeletedUidSet.add(ch.key);
+                if (v?.uid) permDeletedUidSet.add(String(v.uid));
+                if (v?.email) permDeletedEmailSet.add(String(v.email).trim().toLowerCase());
+              }
+            });
+            emitMergedTeachers();
+          }
+        }, () => {}));
+
+        const permEmailRtdbRef = ref(database, `schools/${cleanCode}/permanentlyDeletedTeacherEmails`);
+        extraUnsubs.push(onValue(permEmailRtdbRef, snap => {
+          if (snap.exists()) {
+            snap.forEach(ch => {
+              const v = ch.val();
+              if (v === true || v?.permanentlyDeleted === true) {
+                if (v?.email) permDeletedEmailSet.add(String(v.email).trim().toLowerCase());
+                if (v?.uid) permDeletedUidSet.add(String(v.uid));
+              }
+            });
+            emitMergedTeachers();
+          }
+        }, () => {}));
+
+        const tempRtdbRef = ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers`);
+        extraUnsubs.push(onValue(tempRtdbRef, snap => {
+          tempDeletedUidTs.clear();
+          tempDeletedEmailTs.clear();
+          if (snap.exists()) {
+            snap.forEach(ch => {
+              const v = ch.val();
+              const ts = parseTimeMs(v?.deletedAt) || 1;
+              if (ch.key) tempDeletedUidTs.set(ch.key, Math.max(tempDeletedUidTs.get(ch.key) || 0, ts));
+              if (v?.uid) tempDeletedUidTs.set(String(v.uid), Math.max(tempDeletedUidTs.get(String(v.uid)) || 0, ts));
+              if (v?.email) {
+                const em = String(v.email).trim().toLowerCase();
+                tempDeletedEmailTs.set(em, Math.max(tempDeletedEmailTs.get(em) || 0, ts));
+              }
+            });
+          }
+          emitMergedTeachers();
+        }, () => {}));
+      } catch {}
+
       try {
         const teachersRefPath = ref(database, `schools/${cleanCode}/teachers`);
         this.unsubscribeSchoolTeachersSnapshot = onValue(
@@ -4171,7 +4849,48 @@ class CloudSyncManager {
 
     if (firestore) {
       try {
-        const fsColRef = fsCollection(firestore, `schools/${cleanCode}/teachers`);
+        extraUnsubs.push(
+          fsOnSnapshot(fsCollection(firestore, `schools/${cleanCode}/permanentlyDeletedTeachers`), (snap: any) => {
+            snap.forEach((d: any) => {
+              const v = d.data();
+              if (v?.permanentlyDeleted === true) {
+                permDeletedUidSet.add(d.id);
+                if (v.uid) permDeletedUidSet.add(String(v.uid));
+                if (v.email) permDeletedEmailSet.add(String(v.email).trim().toLowerCase());
+              }
+            });
+            emitMergedTeachers();
+          }, () => {}),
+          fsOnSnapshot(fsCollection(firestore, `schools/${cleanCode}/permanentlyDeletedTeacherEmails`), (snap: any) => {
+            snap.forEach((d: any) => {
+              const v = d.data();
+              if (v?.permanentlyDeleted === true) {
+                if (v.email) permDeletedEmailSet.add(String(v.email).trim().toLowerCase());
+                if (v.uid) permDeletedUidSet.add(String(v.uid));
+              }
+            });
+            emitMergedTeachers();
+          }, () => {}),
+          fsOnSnapshot(fsCollection(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers`), (snap: any) => {
+            snap.forEach((d: any) => {
+              const v = d.data();
+              if (v?.temporarilyDeleted === true) {
+                const ts = parseTimeMs(v.deletedAt) || 1;
+                tempDeletedUidTs.set(d.id, Math.max(tempDeletedUidTs.get(d.id) || 0, ts));
+                if (v.uid) tempDeletedUidTs.set(String(v.uid), Math.max(tempDeletedUidTs.get(String(v.uid)) || 0, ts));
+                if (v.email) {
+                  const em = String(v.email).trim().toLowerCase();
+                  tempDeletedEmailTs.set(em, Math.max(tempDeletedEmailTs.get(em) || 0, ts));
+                }
+              }
+            });
+            emitMergedTeachers();
+          }, () => {})
+        );
+      } catch {}
+
+      try {
+        const fsColRef = fsQuery(fsCollection(firestore, `schools/${cleanCode}/teachers`), fsWhere('schoolCode', '==', cleanCode));
         unsubFsTeachers = fsOnSnapshot(fsColRef, (snapshot: any) => {
           if (snapshot) {
             fsSchoolTeachersMap.clear();
@@ -4185,7 +4904,7 @@ class CloudSyncManager {
           console.warn('Firestore real-time teachers listener note:', fsErr);
         });
 
-        const fsSignupsRef = fsCollection(firestore, `schools/${cleanCode}/teacherSignups`);
+        const fsSignupsRef = fsQuery(fsCollection(firestore, `schools/${cleanCode}/teacherSignups`), fsWhere('schoolCode', '==', cleanCode));
         unsubFsSignups = fsOnSnapshot(fsSignupsRef, (snapshot: any) => {
           if (snapshot) {
             fsSchoolSignupsMap.clear();
@@ -4240,6 +4959,112 @@ class CloudSyncManager {
       if (unsubFsSignups) unsubFsSignups();
       if (unsubFsRootTeachers) unsubFsRootTeachers();
       if (unsubFsCreds) unsubFsCreds();
+      extraUnsubs.forEach(fn => {
+        try { fn(); } catch {}
+      });
+    };
+  }
+
+  public listenToTeacherAccessRevocation(
+    schoolCode: string,
+    teacherUid: string,
+    teacherEmail: string | undefined,
+    sessionLoggedInAt: string | undefined,
+    onRevoked: (mode: 'temporary' | 'permanent') => void
+  ): () => void {
+    if (!schoolCode || !teacherUid) return () => {};
+    const cleanCode = this.sanitizeSchoolCode(schoolCode);
+    const cleanUid = teacherUid.trim();
+    const cleanEmail = (teacherEmail || '').trim().toLowerCase();
+    const sanitizedEmail = cleanEmail ? this.sanitizeEmailKey(cleanEmail) : '';
+    const sessionMs = sessionLoggedInAt ? new Date(sessionLoggedInAt).getTime() : 0;
+    const unsubs: Array<() => void> = [];
+    let triggered = false;
+
+    const triggerOnce = (mode: 'temporary' | 'permanent') => {
+      if (triggered) return;
+      triggered = true;
+      onRevoked(mode);
+    };
+
+    const checkTempDeleted = (data: any) => {
+      if (!data || data.temporarilyDeleted !== true) return;
+      const deletedMs = data.deletedAt ? new Date(data.deletedAt).getTime() : 0;
+      if (!sessionMs || Number.isNaN(sessionMs) || deletedMs >= sessionMs) {
+        triggerOnce('temporary');
+      }
+    };
+
+    if (firestore) {
+      try {
+        unsubs.push(
+          fsOnSnapshot(
+            fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeachers/${cleanUid}`),
+            (snap: any) => {
+              if (snap && snap.exists() && snap.data()?.permanentlyDeleted === true) {
+                triggerOnce('permanent');
+              }
+            },
+            () => {}
+          ),
+          fsOnSnapshot(
+            fsDoc(firestore, `schools/${cleanCode}/temporarilyDeletedTeachers/${cleanUid}`),
+            (snap: any) => {
+              if (snap && snap.exists()) {
+                checkTempDeleted(snap.data());
+              }
+            },
+            () => {}
+          )
+        );
+        if (sanitizedEmail) {
+          unsubs.push(
+            fsOnSnapshot(
+              fsDoc(firestore, `schools/${cleanCode}/permanentlyDeletedTeacherEmails/${sanitizedEmail}`),
+              (snap: any) => {
+                if (snap && snap.exists() && snap.data()?.permanentlyDeleted === true) {
+                  triggerOnce('permanent');
+                }
+              },
+              () => {}
+            )
+          );
+        }
+      } catch {}
+    }
+
+    if (database) {
+      try {
+        unsubs.push(
+          onValue(ref(database, `schools/${cleanCode}/permanentlyDeletedTeachers/${cleanUid}`), snap => {
+            const v = snap.exists() ? snap.val() : null;
+            if (v === true || v?.permanentlyDeleted === true) {
+              triggerOnce('permanent');
+            }
+          }, () => {}),
+          onValue(ref(database, `schools/${cleanCode}/temporarilyDeletedTeachers/${cleanUid}`), snap => {
+            if (snap.exists()) {
+              checkTempDeleted(snap.val());
+            }
+          }, () => {})
+        );
+        if (sanitizedEmail) {
+          unsubs.push(
+            onValue(ref(database, `schools/${cleanCode}/permanentlyDeletedTeacherEmails/${sanitizedEmail}`), snap => {
+              const v = snap.exists() ? snap.val() : null;
+              if (v === true || v?.permanentlyDeleted === true) {
+                triggerOnce('permanent');
+              }
+            }, () => {})
+          );
+        }
+      } catch {}
+    }
+
+    return () => {
+      unsubs.forEach(fn => {
+        try { fn(); } catch {}
+      });
     };
   }
 
@@ -4252,7 +5077,7 @@ class CloudSyncManager {
         await remove(activitiesRefPath).catch(() => {});
       }
       if (firestore) {
-        const snap = await fsGetDocs(fsCollection(firestore, `schools/${cleanCode}/activities`));
+        const snap = await fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/activities`), fsWhere('schoolCode', '==', cleanCode)));
         if (!snap.empty) {
           const batch = fsWriteBatch(firestore);
           snap.forEach((d: any) => batch.delete(d.ref));
@@ -4322,7 +5147,7 @@ class CloudSyncManager {
     let unsubFsAct: (() => void) | null = null;
     if (firestore) {
       try {
-        const fsActRef = fsCollection(firestore, `schools/${cleanCode}/activities`);
+        const fsActRef = fsQuery(fsCollection(firestore, `schools/${cleanCode}/activities`), fsWhere('schoolCode', '==', cleanCode));
         unsubFsAct = fsOnSnapshot(fsActRef, (snapshot: any) => {
           if (snapshot) {
             fsMap.clear();
@@ -4436,7 +5261,7 @@ class CloudSyncManager {
     let unsubFs: (() => void) | null = null;
     if (firestore) {
       try {
-        unsubFs = fsOnSnapshot(fsCollection(firestore, `schools/${cleanCode}/broadcasts`), (snapshot: any) => {
+        unsubFs = fsOnSnapshot(fsQuery(fsCollection(firestore, `schools/${cleanCode}/broadcasts`), fsWhere('schoolCode', '==', cleanCode)), (snapshot: any) => {
           fsMap.clear();
           snapshot.forEach((d: any) => {
             const b = d.data() as PrincipalBroadcast;
@@ -4494,18 +5319,36 @@ class CloudSyncManager {
     return true;
   }
 
-  public async saveTimetablesToSchool(schoolCode: string, slots: TimetableSlot[]): Promise<boolean> {
+  public async saveTimetablesToSchool(schoolCode: string, slots: TimetableSlot[], scopedTeacherId?: string): Promise<boolean> {
     if (!schoolCode) return false;
     const cleanCode = this.sanitizeSchoolCode(schoolCode);
     const uid = auth?.currentUser?.uid;
+    const keepIds = new Set(slots.map(s => s.id).filter(Boolean));
 
     if (database) {
       try {
-        const timetablesMap: Record<string, any> = {};
-        slots.forEach(s => {
-          if (s.id) timetablesMap[s.id] = this.sanitizeTimetablePayload(s, cleanCode, uid);
-        });
-        await set(ref(database, `schools/${cleanCode}/timetables`), timetablesMap);
+        if (scopedTeacherId) {
+          const existingSnap = await get(ref(database, `schools/${cleanCode}/timetables`)).catch(() => null);
+          const updates: Record<string, any> = {};
+          if (existingSnap && existingSnap.exists()) {
+            existingSnap.forEach(child => {
+              const val = child.val();
+              if (child.key && val?.teacherId === scopedTeacherId && !keepIds.has(child.key)) {
+                updates[child.key] = null;
+              }
+            });
+          }
+          slots.forEach(s => {
+            if (s.id) updates[s.id] = this.sanitizeTimetablePayload(s, cleanCode, uid);
+          });
+          await update(ref(database, `schools/${cleanCode}/timetables`), updates);
+        } else {
+          const timetablesMap: Record<string, any> = {};
+          slots.forEach(s => {
+            if (s.id) timetablesMap[s.id] = this.sanitizeTimetablePayload(s, cleanCode, uid);
+          });
+          await set(ref(database, `schools/${cleanCode}/timetables`), timetablesMap);
+        }
       } catch (e) {
         console.warn('RTDB saveTimetablesToSchool warning:', e);
       }
@@ -4514,10 +5357,12 @@ class CloudSyncManager {
     if (firestore) {
       try {
         const batch = fsWriteBatch(firestore);
-        const existingSnap = await fsGetDocs(fsCollection(firestore, `schools/${cleanCode}/timetables`));
-        const keepIds = new Set(slots.map(s => s.id).filter(Boolean));
+        const existingSnap = await fsGetDocs(
+          fsQuery(fsCollection(firestore, `schools/${cleanCode}/timetables`), fsWhere('schoolCode', '==', cleanCode))
+        );
         existingSnap.forEach((d: any) => {
-          if (!keepIds.has(d.id)) {
+          const docTeacherId = d.data()?.teacherId;
+          if (!keepIds.has(d.id) && (!scopedTeacherId || docTeacherId === scopedTeacherId)) {
             batch.delete(d.ref);
           }
         });
@@ -4565,6 +5410,7 @@ class CloudSyncManager {
     if (!schoolCode) return false;
     const cleanCode = this.sanitizeSchoolCode(schoolCode);
     const uid = auth?.currentUser?.uid || '';
+    const prefDocId = uid || 'config';
     const nowIso = new Date().toISOString();
     const payload = {
       ownerUid: uid,
@@ -4582,10 +5428,13 @@ class CloudSyncManager {
     }
     if (firestore) {
       try {
-        await fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/timetablePrefs/config`), payload, { merge: true });
+        await Promise.all([
+          fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/timetablePrefs/${prefDocId}`), payload, { merge: true }),
+          fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/timetablePrefs/config`), payload, { merge: true })
+        ]);
       } catch (e) {
         console.error('Firestore saveTimetablePrefsToSchool error:', e);
-        handleFirestoreError(e, OperationType.WRITE, `schools/${cleanCode}/timetablePrefs/config`);
+        handleFirestoreError(e, OperationType.WRITE, `schools/${cleanCode}/timetablePrefs/${prefDocId}`);
       }
     }
     return true;
@@ -4612,7 +5461,7 @@ class CloudSyncManager {
     let unsubFs: (() => void) | null = null;
     if (firestore) {
       try {
-        unsubFs = fsOnSnapshot(fsCollection(firestore, `schools/${cleanCode}/timetables`), (snapshot: any) => {
+        unsubFs = fsOnSnapshot(fsQuery(fsCollection(firestore, `schools/${cleanCode}/timetables`), fsWhere('schoolCode', '==', cleanCode)), (snapshot: any) => {
           fsMap.clear();
           snapshot.forEach((d: any) => {
             const s = d.data() as TimetableSlot;
@@ -4726,7 +5575,7 @@ class CloudSyncManager {
     let unsubFs: (() => void) | null = null;
     if (firestore) {
       try {
-        unsubFs = fsOnSnapshot(fsCollection(firestore, `schools/${cleanCode}/students`), (snapshot: any) => {
+        unsubFs = fsOnSnapshot(fsQuery(fsCollection(firestore, `schools/${cleanCode}/students`), fsWhere('schoolCode', '==', cleanCode)), (snapshot: any) => {
           fsMap.clear();
           snapshot.forEach((d: any) => {
             const st = d.data() as Student;
@@ -4863,10 +5712,13 @@ class CloudSyncManager {
     if (firestore) {
       try {
         const batch = fsWriteBatch(firestore);
-        const existingSnap = await fsGetDocs(fsCollection(firestore, `schools/${cleanCode}/reminders`));
+        const existingSnap = await fsGetDocs(
+          fsQuery(fsCollection(firestore, `schools/${cleanCode}/reminders`), fsWhere('schoolCode', '==', cleanCode))
+        );
         const keepIds = new Set(reminders.map(r => r.id).filter(Boolean));
         existingSnap.forEach((d: any) => {
-          if (!keepIds.has(d.id)) {
+          const docOwner = d.data()?.ownerUid;
+          if (!keepIds.has(d.id) && (!uid || docOwner === uid)) {
             batch.delete(d.ref);
           }
         });
@@ -4885,6 +5737,254 @@ class CloudSyncManager {
       }
     }
     return true;
+  }
+
+  /**
+   * Hydrates class-scoped subcollections (students, attendance, exams, examMarks) and school reminders/students
+   * into local StorageService for the School Admin Dashboard across any device.
+   */
+  public async hydrateSchoolWorkspaceForAdmin(schoolCode: string, classIds: string[]): Promise<void> {
+    if (!schoolCode) return;
+    const cleanCode = this.sanitizeSchoolCode(schoolCode);
+    this.isApplyingRemoteUpdate = true;
+    setStorageMutationSilenced(true);
+    try {
+      const tasks: Promise<any>[] = [];
+
+      // School-level students fallback & reminders
+      if (firestore) {
+        tasks.push(
+          fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/students`), fsWhere('schoolCode', '==', cleanCode)))
+            .then(snap => {
+              const byClass: Record<string, Student[]> = {};
+              snap.forEach((d: any) => {
+                const st = d.data() as Student;
+                if (st && st.classId) {
+                  if (!byClass[st.classId]) byClass[st.classId] = [];
+                  byClass[st.classId].push({ ...st, id: st.id || d.id });
+                }
+              });
+              Object.entries(byClass).forEach(([cid, list]) => {
+                if (list.length > 0) {
+                  StorageService.saveStudents(this.synthesizeStudentLists(StorageService.getStudents(cid), list), cid);
+                }
+              });
+            })
+            .catch(() => null),
+          fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/reminders`), fsWhere('schoolCode', '==', cleanCode)))
+            .then(snap => {
+              const rems: Reminder[] = [];
+              snap.forEach((d: any) => {
+                const r = d.data() as Reminder;
+                if (r) rems.push({ ...r, id: r.id || d.id });
+              });
+              if (rems.length > 0) {
+                StorageService.saveReminders(this.synthesizeRemindersList(StorageService.getReminders(), rems));
+              }
+            })
+            .catch(() => null)
+        );
+      }
+
+      for (const cid of classIds) {
+        if (!cid) continue;
+        const fsStuds: Student[] = [];
+        const rtStuds: Student[] = [];
+        const fsAtts: AttendanceRecord[] = [];
+        const rtAtts: AttendanceRecord[] = [];
+        const fsExms: Exam[] = [];
+        const rtExms: Exam[] = [];
+        const fsMarks: Record<string, ExamMarksRecord> = {};
+        const rtMarks: Record<string, ExamMarksRecord> = {};
+
+        const subTasks: Promise<any>[] = [];
+        if (firestore) {
+          subTasks.push(
+            fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/students`), fsWhere('schoolCode', '==', cleanCode)))
+              .then(snap => snap.forEach((d: any) => { const v = d.data(); if (v) fsStuds.push({ ...v, id: v.id || d.id }); }))
+              .catch(() => null),
+            fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/attendance`), fsWhere('schoolCode', '==', cleanCode)))
+              .then(snap => snap.forEach((d: any) => { const v = d.data(); if (v) fsAtts.push({ ...v, id: v.id || d.id }); }))
+              .catch(() => null),
+            fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/exams`), fsWhere('schoolCode', '==', cleanCode)))
+              .then(snap => snap.forEach((d: any) => { const v = d.data(); if (v) fsExms.push({ ...v, id: v.id || d.id }); }))
+              .catch(() => null),
+            fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/examMarks`), fsWhere('schoolCode', '==', cleanCode)))
+              .then(snap => snap.forEach((d: any) => {
+                const v = d.data() as ExamMarksRecord;
+                if (v) {
+                  const exId = v.examId || d.id;
+                  fsMarks[exId] = { ...v, examId: exId };
+                }
+              }))
+              .catch(() => null)
+          );
+        }
+        if (database) {
+          subTasks.push(
+            get(ref(database, `schools/${cleanCode}/classes/${cid}/students`))
+              .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v && v.id) rtStuds.push(v); }); })
+              .catch(() => null),
+            get(ref(database, `schools/${cleanCode}/classes/${cid}/attendance`))
+              .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v) rtAtts.push({ ...v, id: v.id || ch.key }); }); })
+              .catch(() => null),
+            get(ref(database, `schools/${cleanCode}/classes/${cid}/exams`))
+              .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v) rtExms.push({ ...v, id: v.id || ch.key }); }); })
+              .catch(() => null),
+            get(ref(database, `schools/${cleanCode}/classes/${cid}/examMarks`))
+              .then(snap => { if (snap.exists()) snap.forEach(ch => { const v = ch.val(); if (v) { const exId = v.examId || ch.key || ''; if (exId) rtMarks[exId] = { ...v, examId: exId }; } }); })
+              .catch(() => null)
+          );
+        }
+
+        tasks.push(
+          Promise.allSettled(subTasks).then(() => {
+            const studs = this.synthesizeStudentLists(rtStuds, fsStuds);
+            if (studs.length > 0) {
+              StorageService.saveStudents(studs, cid);
+            }
+            const atts = this.synthesizeAttendanceRecords(rtAtts, fsAtts);
+            if (atts.length > 0) {
+              StorageService.saveAttendance(atts, cid);
+            }
+            const exms = this.synthesizeExamLists(rtExms, fsExms);
+            if (exms.length > 0) {
+              StorageService.saveExams(exms, cid);
+            }
+            const marks = this.synthesizeExamMarksMap(rtMarks, fsMarks);
+            if (Object.keys(marks).length > 0) {
+              StorageService.saveExamMarksMap(marks, cid);
+            }
+          })
+        );
+      }
+
+      await Promise.race([
+        Promise.allSettled(tasks),
+        new Promise<void>(resolve => setTimeout(resolve, 4000))
+      ]);
+    } finally {
+      setTimeout(() => {
+        setStorageMutationSilenced(false);
+        this.isApplyingRemoteUpdate = false;
+      }, 80);
+    }
+  }
+
+  /**
+   * Real-time listeners for all class-scoped students, attendance, exams, and marks so all 3 authorized
+   * School Admins see live identical metrics across every device.
+   */
+  public listenToSchoolClassScopedData(
+    schoolCode: string,
+    classIds: string[],
+    onUpdated: () => void
+  ): () => void {
+    if (!schoolCode) return () => {};
+    const cleanCode = this.sanitizeSchoolCode(schoolCode);
+    const unsubs: Array<() => void> = [];
+
+    const applySilently = (fn: () => void) => {
+      this.isApplyingRemoteUpdate = true;
+      setStorageMutationSilenced(true);
+      try {
+        fn();
+      } finally {
+        setStorageMutationSilenced(false);
+        this.isApplyingRemoteUpdate = false;
+      }
+      onUpdated();
+    };
+
+    if (firestore) {
+      try {
+        const schoolStudentsRef = fsQuery(fsCollection(firestore, `schools/${cleanCode}/students`), fsWhere('schoolCode', '==', cleanCode));
+        unsubs.push(
+          fsOnSnapshot(schoolStudentsRef, (snap: any) => {
+            const byClass: Record<string, Student[]> = {};
+            snap.forEach((d: any) => {
+              const st = d.data() as Student;
+              if (st && st.classId) {
+                if (!byClass[st.classId]) byClass[st.classId] = [];
+                byClass[st.classId].push({ ...st, id: st.id || d.id });
+              }
+            });
+            if (Object.keys(byClass).length > 0) {
+              applySilently(() => {
+                Object.entries(byClass).forEach(([cid, list]) => {
+                  StorageService.saveStudents(this.synthesizeStudentLists(StorageService.getStudents(cid), list), cid);
+                });
+              });
+            }
+          }, () => {})
+        );
+      } catch {}
+
+      for (const cid of classIds) {
+        if (!cid) continue;
+        try {
+          unsubs.push(
+            fsOnSnapshot(
+              fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/students`), fsWhere('schoolCode', '==', cleanCode)),
+              (snap: any) => {
+                const list: Student[] = [];
+                snap.forEach((d: any) => { const v = d.data(); if (v) list.push({ ...v, id: v.id || d.id }); });
+                applySilently(() => {
+                  StorageService.saveStudents(list.sort((a, b) => (a.rollNo || 0) - (b.rollNo || 0)), cid);
+                });
+              },
+              () => {}
+            ),
+            fsOnSnapshot(
+              fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/attendance`), fsWhere('schoolCode', '==', cleanCode)),
+              (snap: any) => {
+                const list: AttendanceRecord[] = [];
+                snap.forEach((d: any) => { const v = d.data(); if (v) list.push({ ...v, id: v.id || d.id }); });
+                applySilently(() => {
+                  list.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+                  StorageService.saveAttendance(list, cid);
+                });
+              },
+              () => {}
+            ),
+            fsOnSnapshot(
+              fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/exams`), fsWhere('schoolCode', '==', cleanCode)),
+              (snap: any) => {
+                const list: Exam[] = [];
+                snap.forEach((d: any) => { const v = d.data(); if (v) list.push({ ...v, id: v.id || d.id }); });
+                applySilently(() => {
+                  StorageService.saveExams(list, cid);
+                });
+              },
+              () => {}
+            ),
+            fsOnSnapshot(
+              fsQuery(fsCollection(firestore, `schools/${cleanCode}/classes/${cid}/examMarks`), fsWhere('schoolCode', '==', cleanCode)),
+              (snap: any) => {
+                const map: Record<string, ExamMarksRecord> = {};
+                snap.forEach((d: any) => {
+                  const v = d.data() as ExamMarksRecord;
+                  if (v) {
+                    const exId = v.examId || d.id;
+                    map[exId] = { ...v, examId: exId };
+                  }
+                });
+                applySilently(() => {
+                  StorageService.saveExamMarksMap(map, cid);
+                });
+              },
+              () => {}
+            )
+          );
+        } catch {}
+      }
+    }
+
+    return () => {
+      unsubs.forEach(fn => {
+        try { fn(); } catch {}
+      });
+    };
   }
 
   // ------------------ SCHOOL PROFILE ------------------
@@ -5092,7 +6192,7 @@ class CloudSyncManager {
 
     if (firestore) {
       try {
-        const fsSnap = await fsGetDocs(fsCollection(firestore, `schools/${cleanCode}/teachers`)).catch(() => null);
+        const fsSnap = await fsGetDocs(fsQuery(fsCollection(firestore, `schools/${cleanCode}/teachers`), fsWhere('schoolCode', '==', cleanCode))).catch(() => null);
         if (fsSnap) {
           fsSnap.forEach((d: any) => {
             const t = d.data() as TeacherAccount;

@@ -13,14 +13,27 @@ try {
   console.warn('StorageService init warning:', e);
 }
 
-// Initialize OneSignal Push Notifications
-initOneSignal().catch((err) => {
-  console.warn('[OneSignal] Startup init notice:', err);
-});
+// Initialize OneSignal Push Notifications outside embedded preview iframes
+const isEmbeddedPreview = (() => {
+  try {
+    return typeof window !== 'undefined' && (
+      window.location.hostname === 'localhost' ||
+      window.location.hostname.includes('.run.app') ||
+      window.self !== window.top
+    );
+  } catch {
+    return true;
+  }
+})();
+
+if (!isEmbeddedPreview) {
+  initOneSignal().catch((err) => {
+    console.warn('[OneSignal] Startup init notice:', err);
+  });
+}
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
-  rootEl.setAttribute('data-mounted', 'true');
   createRoot(rootEl).render(
     <StrictMode>
       <ErrorBoundary>

@@ -59,7 +59,8 @@ describe('Firestore Security Rules & Dirty Dozen Verification', () => {
       'match /loginActivities/{actId}',
       'match /tokens/{userId}',
       'match /temporarilyDeletedTeachers/{teacherId}',
-      'match /permanentlyDeletedTeachers/{teacherId}'
+      'match /permanentlyDeletedTeachers/{teacherId}',
+      'match /permanentlyDeletedTeacherEmails/{emailKey}'
     ];
 
     for (const segment of requiredMatches) {

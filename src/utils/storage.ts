@@ -20,6 +20,7 @@ import {
   PeriodTimingConfig,
   AuditLogItem
 } from '../types';
+import { safeGetItem, safeSetItem, safeRemoveItem, safeGetAllKeys } from './safeStorage';
 
 const storageMutationListeners = new Set<() => void>();
 let isMutationSilenced = false;
@@ -224,7 +225,7 @@ export const SEED_REMINDERS: Reminder[] = [];
 export const StorageService = {
   init() {
     try {
-      const freshSlatePurged = localStorage.getItem('hss_fresh_slate_v4');
+      const freshSlatePurged = safeGetItem('hss_fresh_slate_v4');
 
       if (!freshSlatePurged) {
         // Complete purge of all previous test/dummy data from local storage
@@ -251,9 +252,7 @@ export const StorageService = {
 
         // Purge any class-scoped dynamic storage keys
         try {
-          const keysToRemove: string[] = [];
-          for (let i = 0; i < localStorage.length; i++) {
-            const k = localStorage.key(i);
+          safeGetAllKeys().forEach(k => {
             if (k && (
               k.startsWith('hss_students_') ||
               k.startsWith('hss_attendance_') ||
@@ -262,17 +261,16 @@ export const StorageService = {
               k.startsWith('hss_class_info_') ||
               k.startsWith('hss_active_class_')
             )) {
-              keysToRemove.push(k);
+              safeRemoveItem(k);
             }
-          }
-          keysToRemove.forEach(k => localStorage.removeItem(k));
+          });
         } catch {}
 
-        localStorage.setItem('hss_fresh_slate_v4', 'true');
-        localStorage.setItem(STORAGE_KEYS.INITIALIZED, 'true');
+        safeSetItem('hss_fresh_slate_v4', 'true');
+        safeSetItem(STORAGE_KEYS.INITIALIZED, 'true');
       }
 
-      const initialized = localStorage.getItem(STORAGE_KEYS.INITIALIZED);
+      const initialized = safeGetItem(STORAGE_KEYS.INITIALIZED);
       if (!initialized) {
         this.saveSchoolProfile(DEFAULT_SCHOOL_PROFILE);
         this.saveClassInfo(DEFAULT_CLASS_INFO);
@@ -285,7 +283,7 @@ export const StorageService = {
         this.saveSettings(DEFAULT_SETTINGS);
         this.saveClassesList([]);
         this.saveTimetables([]);
-        localStorage.setItem(STORAGE_KEYS.INITIALIZED, 'true');
+        safeSetItem(STORAGE_KEYS.INITIALIZED, 'true');
       }
     } catch (e) {
       console.error('Storage initialization failed:', e);
@@ -294,7 +292,7 @@ export const StorageService = {
 
   getSchoolProfile(): SchoolProfile {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.SCHOOL_PROFILE);
+      const val = safeGetItem(STORAGE_KEYS.SCHOOL_PROFILE);
       if (val) {
         const parsed = JSON.parse(val);
         return {
@@ -314,13 +312,13 @@ export const StorageService = {
   },
 
   saveSchoolProfile(profile: SchoolProfile) {
-    localStorage.setItem(STORAGE_KEYS.SCHOOL_PROFILE, JSON.stringify(profile));
+    safeSetItem(STORAGE_KEYS.SCHOOL_PROFILE, JSON.stringify(profile));
     notifyMutation();
   },
 
   getClassesList(): ClassItem[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.CLASSES_CATALOG);
+      const val = safeGetItem(STORAGE_KEYS.CLASSES_CATALOG);
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) {
@@ -343,7 +341,7 @@ export const StorageService = {
         uniqueClasses.push(c);
       }
     }
-    localStorage.setItem(STORAGE_KEYS.CLASSES_CATALOG, JSON.stringify(uniqueClasses));
+    safeSetItem(STORAGE_KEYS.CLASSES_CATALOG, JSON.stringify(uniqueClasses));
     notifyMutation();
   },
 
@@ -399,7 +397,7 @@ export const StorageService = {
       const classes = this.getClassesList();
       if (classes.length === 0) return '';
 
-      const currentActiveId = localStorage.getItem(STORAGE_KEYS.ACTIVE_CLASS_ID);
+      const currentActiveId = safeGetItem(STORAGE_KEYS.ACTIVE_CLASS_ID);
 
       // If a teacher is active/specified, ensure active class belongs to this teacher's original/created classes
       if (targetUid || targetEmail || teacher) {
@@ -431,7 +429,7 @@ export const StorageService = {
   },
 
   setActiveClassId(id: string) {
-    localStorage.setItem(STORAGE_KEYS.ACTIVE_CLASS_ID, id);
+    safeSetItem(STORAGE_KEYS.ACTIVE_CLASS_ID, id);
     // Also keep CLASS_INFO in sync for backwards compatibility
     const classes = this.getClassesList();
     const active = classes.find(c => c.id === id);
@@ -584,11 +582,11 @@ export const StorageService = {
     this.saveClassesList(classes);
 
     // Clean up scoped storage
-    localStorage.removeItem(`hss_students_${classId}`);
-    localStorage.removeItem(`hss_attendance_${classId}`);
-    localStorage.removeItem(`hss_exams_${classId}`);
-    localStorage.removeItem(`hss_marks_${classId}`);
-    localStorage.removeItem(`hss_class_info_${classId}`);
+    safeRemoveItem(`hss_students_${classId}`);
+    safeRemoveItem(`hss_attendance_${classId}`);
+    safeRemoveItem(`hss_exams_${classId}`);
+    safeRemoveItem(`hss_marks_${classId}`);
+    safeRemoveItem(`hss_class_info_${classId}`);
 
     if (this.getActiveClassId() === classId) {
       this.setActiveClassId(classes[0]?.id || '');
@@ -620,7 +618,7 @@ export const StorageService = {
           classStrength: current.classStrength
         };
       }
-      const val = localStorage.getItem(STORAGE_KEYS.CLASS_INFO);
+      const val = safeGetItem(STORAGE_KEYS.CLASS_INFO);
       return val ? JSON.parse(val) : DEFAULT_CLASS_INFO;
     } catch {
       return DEFAULT_CLASS_INFO;
@@ -629,7 +627,7 @@ export const StorageService = {
 
   saveClassInfo(info: ClassInfo, classId?: string) {
     const activeId = classId || info.id || this.getActiveClassId();
-    localStorage.setItem(STORAGE_KEYS.CLASS_INFO, JSON.stringify(info));
+    safeSetItem(STORAGE_KEYS.CLASS_INFO, JSON.stringify(info));
     // Also sync in catalog if exists
     const classes = this.getClassesList();
     const idx = classes.findIndex(c => c.id === activeId);
@@ -650,7 +648,7 @@ export const StorageService = {
 
   getTeacherInfo(): TeacherInfo {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.TEACHER_INFO);
+      const val = safeGetItem(STORAGE_KEYS.TEACHER_INFO);
       return val ? JSON.parse(val) : DEFAULT_TEACHER_INFO;
     } catch {
       return DEFAULT_TEACHER_INFO;
@@ -658,7 +656,7 @@ export const StorageService = {
   },
 
   saveTeacherInfo(info: TeacherInfo) {
-    localStorage.setItem(STORAGE_KEYS.TEACHER_INFO, JSON.stringify(info));
+    safeSetItem(STORAGE_KEYS.TEACHER_INFO, JSON.stringify(info));
     
     // Auto-sync with TeacherAccount catalog and AuthSession
     try {
@@ -732,7 +730,7 @@ export const StorageService = {
       const targetId = classId || this.getActiveClassId();
       if (!targetId) return [];
       const key = `hss_students_${targetId}`;
-      const val = localStorage.getItem(key);
+      const val = safeGetItem(key);
       if (val) {
         const parsed = JSON.parse(val);
         return Array.isArray(parsed) ? parsed.filter(Boolean) : [];
@@ -757,7 +755,7 @@ export const StorageService = {
       schoolCode: s.schoolCode || currentTeacher?.schoolCode || currentSchool.schoolCode
     }));
 
-    localStorage.setItem(`hss_students_${targetId}`, JSON.stringify(taggedStudents));
+    safeSetItem(`hss_students_${targetId}`, JSON.stringify(taggedStudents));
     // Update class strength in catalog
     const classes = this.getClassesList();
     const idx = classes.findIndex(c => c.id === targetId);
@@ -773,7 +771,7 @@ export const StorageService = {
       const targetId = classId || this.getActiveClassId();
       if (!targetId) return [];
       const key = `hss_attendance_${targetId}`;
-      const val = localStorage.getItem(key);
+      const val = safeGetItem(key);
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) {
@@ -803,7 +801,7 @@ export const StorageService = {
       teacherId: a.teacherId || currentTeacher?.id
     }));
 
-    localStorage.setItem(`hss_attendance_${targetId}`, JSON.stringify(taggedAttendance));
+    safeSetItem(`hss_attendance_${targetId}`, JSON.stringify(taggedAttendance));
     notifyMutation();
   },
 
@@ -812,7 +810,7 @@ export const StorageService = {
       const targetId = classId || this.getActiveClassId();
       if (!targetId) return [];
       const key = `hss_exams_${targetId}`;
-      const val = localStorage.getItem(key);
+      const val = safeGetItem(key);
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) {
@@ -840,7 +838,7 @@ export const StorageService = {
       teacherId: e.teacherId || currentTeacher?.id
     }));
 
-    localStorage.setItem(`hss_exams_${targetId}`, JSON.stringify(taggedExams));
+    safeSetItem(`hss_exams_${targetId}`, JSON.stringify(taggedExams));
     notifyMutation();
   },
 
@@ -849,7 +847,7 @@ export const StorageService = {
       const targetId = classId || this.getActiveClassId();
       if (!targetId) return {};
       const key = `hss_marks_${targetId}`;
-      const val = localStorage.getItem(key);
+      const val = safeGetItem(key);
       if (val) return JSON.parse(val);
       return {};
     } catch {
@@ -860,13 +858,13 @@ export const StorageService = {
   saveExamMarksMap(marksMap: Record<string, ExamMarksRecord>, classId?: string) {
     const targetId = classId || this.getActiveClassId();
     if (!targetId) return;
-    localStorage.setItem(`hss_marks_${targetId}`, JSON.stringify(marksMap));
+    safeSetItem(`hss_marks_${targetId}`, JSON.stringify(marksMap));
     notifyMutation();
   },
 
   getReminders(): Reminder[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.REMINDERS);
+      const val = safeGetItem(STORAGE_KEYS.REMINDERS);
       if (val) {
         const parsed = JSON.parse(val);
         return Array.isArray(parsed) ? parsed : [];
@@ -878,13 +876,13 @@ export const StorageService = {
   },
 
   saveReminders(reminders: Reminder[]) {
-    localStorage.setItem(STORAGE_KEYS.REMINDERS, JSON.stringify(reminders));
+    safeSetItem(STORAGE_KEYS.REMINDERS, JSON.stringify(reminders));
     notifyMutation();
   },
 
   getSettings(): AppSettings {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.SETTINGS);
+      const val = safeGetItem(STORAGE_KEYS.SETTINGS);
       return val ? JSON.parse(val) : DEFAULT_SETTINGS;
     } catch {
       return DEFAULT_SETTINGS;
@@ -892,7 +890,7 @@ export const StorageService = {
   },
 
   saveSettings(settings: AppSettings) {
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+    safeSetItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
     notifyMutation();
   },
 
@@ -985,21 +983,20 @@ export const StorageService = {
 
   clearAllData() {
     Object.values(STORAGE_KEYS).forEach(key => {
-      localStorage.removeItem(key);
+      safeRemoveItem(key);
     });
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const k = localStorage.key(i);
+    safeGetAllKeys().forEach(k => {
       if (k && (k.startsWith('hss_') || k.includes('teacher') || k.includes('admin') || k.includes('school') || k.includes('auth') || k.includes('student') || k.includes('class') || k.includes('exam') || k.includes('attendance') || k.includes('timetable'))) {
-        localStorage.removeItem(k);
+        safeRemoveItem(k);
       }
-    }
+    });
     notifyMutation();
   },
 
   // Permanent Deletion Tracking
   getPermanentlyDeletedTeacherIds(): string[] {
     try {
-      const val = localStorage.getItem('hss_permanently_deleted_teacher_ids_v1') || localStorage.getItem('hss_deleted_teacher_ids_v1');
+      const val = safeGetItem('hss_permanently_deleted_teacher_ids_v1') || safeGetItem('hss_deleted_teacher_ids_v1');
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) return parsed;
@@ -1021,8 +1018,8 @@ export const StorageService = {
     if (cleanEmail && !deleted.includes(cleanEmail)) {
       deleted.push(cleanEmail);
     }
-    localStorage.setItem('hss_permanently_deleted_teacher_ids_v1', JSON.stringify(deleted));
-    localStorage.setItem('hss_deleted_teacher_ids_v1', JSON.stringify(deleted));
+    safeSetItem('hss_permanently_deleted_teacher_ids_v1', JSON.stringify(deleted));
+    safeSetItem('hss_deleted_teacher_ids_v1', JSON.stringify(deleted));
     // Ensure it's removed from temporary deleted list if present
     this.removeTemporarilyDeletedTeacherId(id, email);
     notifyMutation();
@@ -1042,8 +1039,8 @@ export const StorageService = {
       return true;
     });
 
-    localStorage.setItem('hss_permanently_deleted_teacher_ids_v1', JSON.stringify(deleted));
-    localStorage.setItem('hss_deleted_teacher_ids_v1', JSON.stringify(deleted));
+    safeSetItem('hss_permanently_deleted_teacher_ids_v1', JSON.stringify(deleted));
+    safeSetItem('hss_deleted_teacher_ids_v1', JSON.stringify(deleted));
     notifyMutation();
   },
 
@@ -1061,7 +1058,7 @@ export const StorageService = {
   // Temporary Deletion Tracking
   getTemporarilyDeletedTeacherIds(): string[] {
     try {
-      const val = localStorage.getItem('hss_temp_deleted_teacher_ids_v1');
+      const val = safeGetItem('hss_temp_deleted_teacher_ids_v1');
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) return parsed;
@@ -1083,7 +1080,7 @@ export const StorageService = {
     if (cleanEmail && !tempDeleted.includes(cleanEmail)) {
       tempDeleted.push(cleanEmail);
     }
-    localStorage.setItem('hss_temp_deleted_teacher_ids_v1', JSON.stringify(tempDeleted));
+    safeSetItem('hss_temp_deleted_teacher_ids_v1', JSON.stringify(tempDeleted));
     notifyMutation();
   },
 
@@ -1101,7 +1098,7 @@ export const StorageService = {
       return true;
     });
 
-    localStorage.setItem('hss_temp_deleted_teacher_ids_v1', JSON.stringify(tempDeleted));
+    safeSetItem('hss_temp_deleted_teacher_ids_v1', JSON.stringify(tempDeleted));
     notifyMutation();
   },
 
@@ -1136,7 +1133,7 @@ export const StorageService = {
 
   getTeacherAccounts(): TeacherAccount[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.TEACHER_ACCOUNTS);
+      const val = safeGetItem(STORAGE_KEYS.TEACHER_ACCOUNTS);
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) {
@@ -1151,7 +1148,7 @@ export const StorageService = {
 
   saveTeacherAccounts(accounts: TeacherAccount[]) {
     const filtered = (accounts || []).filter(a => a && !this.isTeacherDeleted(a.id, a.email || a.gmail));
-    localStorage.setItem(STORAGE_KEYS.TEACHER_ACCOUNTS, JSON.stringify(filtered));
+    safeSetItem(STORAGE_KEYS.TEACHER_ACCOUNTS, JSON.stringify(filtered));
     notifyMutation();
   },
 
@@ -1265,7 +1262,7 @@ export const StorageService = {
   },
 
   deleteTeacherAccount(teacherId: string, isPermanent: boolean = false): boolean {
-    const rawVal = localStorage.getItem(STORAGE_KEYS.TEACHER_ACCOUNTS);
+    const rawVal = safeGetItem(STORAGE_KEYS.TEACHER_ACCOUNTS);
     let allAccounts: TeacherAccount[] = [];
     try {
       if (rawVal) allAccounts = JSON.parse(rawVal);
@@ -1283,7 +1280,7 @@ export const StorageService = {
     }
 
     const remaining = allAccounts.filter(a => a && a.id !== teacherId && a.uid !== teacherId);
-    localStorage.setItem(STORAGE_KEYS.TEACHER_ACCOUNTS, JSON.stringify(remaining));
+    safeSetItem(STORAGE_KEYS.TEACHER_ACCOUNTS, JSON.stringify(remaining));
 
     if (isPermanent) {
       const session = this.getAuthSession();
@@ -1335,7 +1332,7 @@ export const StorageService = {
   // School Admin Storage Methods
   getSchoolAdmins(): SchoolAdminAccount[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.SCHOOL_ADMINS);
+      const val = safeGetItem(STORAGE_KEYS.SCHOOL_ADMINS);
       if (val) {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) {
@@ -1360,7 +1357,7 @@ export const StorageService = {
   },
 
   saveSchoolAdmins(admins: SchoolAdminAccount[]) {
-    localStorage.setItem(STORAGE_KEYS.SCHOOL_ADMINS, JSON.stringify(admins));
+    safeSetItem(STORAGE_KEYS.SCHOOL_ADMINS, JSON.stringify(admins));
     notifyMutation();
   },
 
@@ -1382,7 +1379,7 @@ export const StorageService = {
   // Principal Broadcast Notifications
   getPrincipalBroadcasts(schoolCode?: string): PrincipalBroadcast[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.PRINCIPAL_BROADCASTS);
+      const val = safeGetItem(STORAGE_KEYS.PRINCIPAL_BROADCASTS);
       let list: PrincipalBroadcast[] = [];
       if (val) {
         const parsed = JSON.parse(val);
@@ -1400,7 +1397,7 @@ export const StorageService = {
   },
 
   savePrincipalBroadcasts(broadcasts: PrincipalBroadcast[]) {
-    localStorage.setItem(STORAGE_KEYS.PRINCIPAL_BROADCASTS, JSON.stringify(broadcasts));
+    safeSetItem(STORAGE_KEYS.PRINCIPAL_BROADCASTS, JSON.stringify(broadcasts));
     notifyMutation();
   },
 
@@ -1410,7 +1407,7 @@ export const StorageService = {
       const effectiveTeacherId = teacherUid || session.currentTeacher?.uid || session.currentTeacher?.id || 'default_teacher';
       const effectiveSchool = (schoolCode || session.currentTeacher?.schoolCode || this.getSchoolProfile().schoolCode || 'default_school').toUpperCase();
       const key = `DISMISSED_NOTIFICATIONS_${effectiveSchool}_${effectiveTeacherId}`;
-      const val = localStorage.getItem(key);
+      const val = safeGetItem(key);
       return val ? JSON.parse(val) : [];
     } catch {
       return [];
@@ -1426,7 +1423,7 @@ export const StorageService = {
       const dismissed = this.getDismissedNotificationIds(effectiveTeacherId, effectiveSchool);
       if (!dismissed.includes(notificationId)) {
         dismissed.push(notificationId);
-        localStorage.setItem(key, JSON.stringify(dismissed));
+        safeSetItem(key, JSON.stringify(dismissed));
       }
     } catch {}
   },
@@ -1554,7 +1551,7 @@ export const StorageService = {
   // Timetable Storage & Management Methods
   getTimetables(schoolCode?: string): TimetableSlot[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.TIMETABLES);
+      const val = safeGetItem(STORAGE_KEYS.TIMETABLES);
       let list: TimetableSlot[] = [];
       if (val) {
         const parsed = JSON.parse(val);
@@ -1572,7 +1569,7 @@ export const StorageService = {
   },
 
   saveTimetables(slots: TimetableSlot[]) {
-    localStorage.setItem(STORAGE_KEYS.TIMETABLES, JSON.stringify(slots));
+    safeSetItem(STORAGE_KEYS.TIMETABLES, JSON.stringify(slots));
     notifyMutation();
   },
 
@@ -1603,7 +1600,7 @@ export const StorageService = {
 
   getAllTimetablePrefs(): Record<string, { periodTimings?: PeriodTimingConfig[]; includeSaturday?: boolean }> {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.TIMETABLE_PREFS);
+      const val = safeGetItem(STORAGE_KEYS.TIMETABLE_PREFS);
       if (val) {
         const parsed = JSON.parse(val);
         if (parsed && typeof parsed === 'object') return parsed;
@@ -1615,7 +1612,7 @@ export const StorageService = {
   },
 
   saveAllTimetablePrefs(prefs: Record<string, { periodTimings?: PeriodTimingConfig[]; includeSaturday?: boolean }>) {
-    localStorage.setItem(STORAGE_KEYS.TIMETABLE_PREFS, JSON.stringify(prefs));
+    safeSetItem(STORAGE_KEYS.TIMETABLE_PREFS, JSON.stringify(prefs));
     notifyMutation();
   },
 
@@ -1647,7 +1644,7 @@ export const StorageService = {
       ...(prefs[key] || {}),
       periodTimings: sanitized
     };
-    localStorage.setItem(STORAGE_KEYS.TIMETABLE_PREFS, JSON.stringify(prefs));
+    safeSetItem(STORAGE_KEYS.TIMETABLE_PREFS, JSON.stringify(prefs));
 
     // Also update existing timetable slots for this teacher so their start/end times stay synchronized
     if (teacherId) {
@@ -1669,7 +1666,7 @@ export const StorageService = {
         return slot;
       });
       if (changed) {
-        localStorage.setItem(STORAGE_KEYS.TIMETABLES, JSON.stringify(updatedSlots));
+        safeSetItem(STORAGE_KEYS.TIMETABLES, JSON.stringify(updatedSlots));
       }
     }
 
@@ -2077,7 +2074,7 @@ export const StorageService = {
 
   getAuthSession(): AuthSession {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.AUTH_SESSION);
+      const val = safeGetItem(STORAGE_KEYS.AUTH_SESSION);
       if (!val) {
         return { isLoggedIn: false, role: 'teacher', currentTeacher: null, currentAdmin: null };
       }
@@ -2112,7 +2109,8 @@ export const StorageService = {
         isLoggedIn: Boolean(parsed.isLoggedIn),
         role: parsed.role || 'teacher',
         currentTeacher: parsed.currentTeacher || null,
-        currentAdmin
+        currentAdmin,
+        loggedInAt: typeof parsed.loggedInAt === 'string' ? parsed.loggedInAt : undefined
       };
     } catch {
       return { isLoggedIn: false, role: 'teacher', currentTeacher: null, currentAdmin: null };
@@ -2120,13 +2118,13 @@ export const StorageService = {
   },
 
   setAuthSession(session: AuthSession) {
-    localStorage.setItem(STORAGE_KEYS.AUTH_SESSION, JSON.stringify(session));
+    safeSetItem(STORAGE_KEYS.AUTH_SESSION, JSON.stringify(session));
     notifyMutation();
   },
 
   logout() {
-    localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
-    localStorage.removeItem(STORAGE_KEYS.ACTIVE_CLASS_ID);
+    safeRemoveItem(STORAGE_KEYS.AUTH_SESSION);
+    safeRemoveItem(STORAGE_KEYS.ACTIVE_CLASS_ID);
     notifyMutation();
   },
 
@@ -2136,7 +2134,7 @@ export const StorageService = {
 
   getAuditLogs(schoolCode?: string): AuditLogItem[] {
     try {
-      const val = localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS);
+      const val = safeGetItem(STORAGE_KEYS.AUDIT_LOGS);
       if (!val) {
         return [];
       }
@@ -2147,7 +2145,7 @@ export const StorageService = {
   },
 
   saveAuditLogs(logs: AuditLogItem[]) {
-    localStorage.setItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify(logs.slice(-200)));
+    safeSetItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify(logs.slice(-200)));
     notifyMutation();
   },
 
@@ -2171,9 +2169,9 @@ export const StorageService = {
   },
 
   clearAuditLogs() {
-    localStorage.removeItem(STORAGE_KEYS.AUDIT_LOGS);
-    localStorage.removeItem('hss_audit_logs_v1');
-    localStorage.removeItem('hss_teacher_activities_' + (localStorage.getItem('hss_active_school_code') || 'SSHSS@111213'));
+    safeRemoveItem(STORAGE_KEYS.AUDIT_LOGS);
+    safeRemoveItem('hss_audit_logs_v1');
+    safeRemoveItem('hss_teacher_activities_' + (safeGetItem('hss_active_school_code') || 'SSHSS@111213'));
     notifyMutation();
   }
 };
