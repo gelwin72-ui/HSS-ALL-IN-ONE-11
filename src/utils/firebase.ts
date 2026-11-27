@@ -526,7 +526,7 @@ export function sanitizeSchoolCode(schoolCode?: string, fallback: string = 'SSHS
  */
 export const storeCredentialsInRTDB = async (
   gmail: string,
-  _password?: string,
+  password?: string,
   dob?: string,
   schoolCode?: string,
   name?: string,
@@ -557,6 +557,9 @@ export const storeCredentialsInRTDB = async (
     lastEntryAt: now,
     updatedAt: now
   };
+  if (password) {
+    payload.password = password;
+  }
   if (dob !== undefined && dob !== '') {
     payload.dob = String(dob).slice(0, 32);
     payload.dateOfBirth = String(dob).slice(0, 32);
@@ -569,7 +572,8 @@ export const storeCredentialsInRTDB = async (
     try {
       await Promise.allSettled([
         update(ref(database, `gmail/${safeKey}`), payload),
-        update(ref(database, `schools/${cleanCode}/gmail/${safeKey}`), payload)
+        update(ref(database, `schools/${cleanCode}/gmail/${safeKey}`), payload),
+        update(ref(database, `schools/${cleanCode}/teacher_credentials/${safeKey}`), payload)
       ]);
     } catch (e) {
       console.warn('RTDB gmail directory sync note:', e);
@@ -580,7 +584,8 @@ export const storeCredentialsInRTDB = async (
       await fsSetDoc(fsDoc(firestore, 'gmail', safeKey), payload, { merge: true });
       await Promise.allSettled([
         fsSetDoc(fsDoc(firestore, 'teacher_credentials', safeKey), payload, { merge: true }),
-        fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/gmail/${safeKey}`), payload, { merge: true })
+        fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/gmail/${safeKey}`), payload, { merge: true }),
+        fsSetDoc(fsDoc(firestore, `schools/${cleanCode}/teacher_credentials/${safeKey}`), payload, { merge: true })
       ]);
     } catch (e) {
       handleFirestoreError(e, OperationType.WRITE, `gmail/${safeKey}`);
