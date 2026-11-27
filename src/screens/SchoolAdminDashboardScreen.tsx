@@ -621,7 +621,7 @@ export const SchoolAdminDashboardScreen: React.FC<SchoolAdminDashboardScreenProp
         assignedClass: raw.assignedClass || existing?.assignedClass || '',
         academicYear: raw.academicYear || existing?.academicYear || '',
         designation: raw.designation || existing?.designation || 'Class Teacher',
-        status: (raw.status as 'active' | 'inactive' | 'suspended') || existing?.status || 'active',
+        status: raw.status === 'suspended' || existing?.status === 'suspended' ? 'suspended' : 'active',
         createdAt: raw.createdAt || existing?.createdAt || new Date().toISOString()
       };
 

@@ -6237,7 +6237,7 @@ class CloudSyncManager {
         (t.gmail && t.gmail.toLowerCase() === cleanGmail)
       );
       if (localMatch) {
-        if (localMatch.status && localMatch.status !== 'active') {
+        if (localMatch.status && localMatch.status === 'suspended') {
           return { found: true, valid: false, reason: 'status_inactive', teacher: localMatch };
         }
         if (cleanSchoolCode && localMatch.schoolCode && localMatch.schoolCode.toUpperCase() !== cleanSchoolCode) {
@@ -6411,7 +6411,7 @@ class CloudSyncManager {
 
     if (matchedTeacher) {
       const t = matchedTeacher as TeacherAccount;
-      if (t.status && t.status !== 'active') {
+      if (t.status && t.status === 'suspended') {
         return { found: true, valid: false, reason: 'status_inactive', teacher: t };
       }
       if (cleanSchoolCode && t.schoolCode && t.schoolCode.toUpperCase() !== cleanSchoolCode) {
