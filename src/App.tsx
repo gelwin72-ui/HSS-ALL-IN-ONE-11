@@ -608,15 +608,11 @@ export function App() {
         classStrength: updated.length,
         schoolCode
       };
-      CloudSync.saveClassToSchool(schoolCode, updatedCls, updated).catch(err => {
-        console.error('Firestore student class sync error:', err);
-        showToast('Cloud sync warning: Could not sync new student to Firestore.', 'warning');
-      });
-    } else {
-      CloudSync.saveStudentToSchool(schoolCode, { ...newStudent, classId: activeClassId }).catch(err => {
-        console.error('Firestore saveStudentToSchool error:', err);
-      });
+      CloudSync.saveClassToSchool(schoolCode, updatedCls).catch(() => {});
     }
+    CloudSync.saveStudentToSchool(schoolCode, { ...newStudent, classId: activeClassId }).catch(err => {
+      console.error('Firestore saveStudentToSchool error:', err);
+    });
     CloudSync.recordTeacherActivity(schoolCode, {
       teacherId: currentTeacher?.id || 'teacher',
       teacherName: currentTeacher?.name || 'Teacher',
@@ -625,7 +621,7 @@ export function App() {
       activityType: 'student_added',
       description: `Enrolled student "${newStudent.name}" (Roll #${newStudent.rollNo}) in class.`
     }).catch(() => {});
-    CloudSync.scheduleAutoSync(true);
+    CloudSync.scheduleAutoSync();
 
     showToast(`Student "${newStudent.name}" enrolled!`, 'success');
     return true;
@@ -653,15 +649,11 @@ export function App() {
         classStrength: updated.length,
         schoolCode
       };
-      CloudSync.saveClassToSchool(schoolCode, updatedCls, updated).catch(err => {
-        console.error('Firestore update student error:', err);
-        showToast('Cloud sync warning: Could not update student in Firestore.', 'warning');
-      });
-    } else {
-      CloudSync.saveStudentToSchool(schoolCode, { ...updatedStudent, classId: activeClassId }).catch(err => {
-        console.error('Firestore update student note:', err);
-      });
+      CloudSync.saveClassToSchool(schoolCode, updatedCls).catch(() => {});
     }
+    CloudSync.saveStudentToSchool(schoolCode, { ...updatedStudent, classId: activeClassId }).catch(err => {
+      console.error('Firestore update student note:', err);
+    });
     CloudSync.recordTeacherActivity(schoolCode, {
       teacherId: currentTeacher?.id || 'teacher',
       teacherName: currentTeacher?.name || 'Teacher',
@@ -670,7 +662,7 @@ export function App() {
       activityType: 'profile_updated',
       description: `Updated details for student "${updatedStudent.name}" (Roll #${updatedStudent.rollNo}).`
     }).catch(() => {});
-    CloudSync.scheduleAutoSync(true);
+    CloudSync.scheduleAutoSync();
 
     showToast(`Student "${updatedStudent.name}" updated!`, 'success');
     return true;
@@ -697,7 +689,7 @@ export function App() {
         classStrength: updated.length,
         schoolCode
       };
-      CloudSync.saveClassToSchool(schoolCode, updatedCls, updated).catch(() => {});
+      CloudSync.saveClassToSchool(schoolCode, updatedCls).catch(() => {});
     }
     CloudSync.recordTeacherActivity(schoolCode, {
       teacherId: currentTeacher?.id || 'teacher',
@@ -707,7 +699,7 @@ export function App() {
       activityType: 'profile_updated',
       description: `Removed student record "${target?.name || ''}".`
     }).catch(() => {});
-    CloudSync.scheduleAutoSync(true);
+    CloudSync.scheduleAutoSync();
 
     showToast(`Removed student ${target?.name || ''}`, 'info');
   };
@@ -734,7 +726,7 @@ export function App() {
         classStrength: updated.length,
         schoolCode
       };
-      CloudSync.saveClassToSchool(schoolCode, updatedCls, updated).catch(() => {});
+      CloudSync.saveClassToSchool(schoolCode, updatedCls).catch(() => {});
     }
     CloudSync.recordTeacherActivity(schoolCode, {
       teacherId: currentTeacher?.id || 'teacher',
@@ -744,7 +736,7 @@ export function App() {
       activityType: 'profile_updated',
       description: `Deleted ${ids.length} student records from class.`
     }).catch(() => {});
-    CloudSync.scheduleAutoSync(true);
+    CloudSync.scheduleAutoSync();
 
     showToast(`Deleted ${ids.length} students.`, 'info');
   };

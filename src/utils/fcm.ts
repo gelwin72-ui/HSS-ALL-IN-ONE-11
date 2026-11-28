@@ -340,14 +340,19 @@ async function saveTokenToDatabase(
     }
 
     if (firestore) {
-      try {
-        const fsTokenRef = fsDoc(firestore, 'fcm_tokens', userUid, 'tokens', tokenId);
-        await fsSetDoc(fsTokenRef, record, { merge: true });
+      const sig = `${userUid}:${cleanSchoolCode}:${tokenId}:${JSON.stringify(prefs)}`;
+      const prevSig = safeGetItem('hss_fcm_synced_sig_v1');
+      if (prevSig !== sig) {
+        try {
+          const fsTokenRef = fsDoc(firestore, 'fcm_tokens', userUid, 'tokens', tokenId);
+          await fsSetDoc(fsTokenRef, record, { merge: true });
 
-        const fsSchoolTokenRef = fsDoc(firestore, 'schools', cleanSchoolCode, 'tokens', userUid);
-        await fsSetDoc(fsSchoolTokenRef, record, { merge: true });
-      } catch (fsErr) {
-        console.warn('[FCM] Firestore token save warning:', fsErr);
+          const fsSchoolTokenRef = fsDoc(firestore, 'schools', cleanSchoolCode, 'tokens', userUid);
+          await fsSetDoc(fsSchoolTokenRef, record, { merge: true });
+          safeSetItem('hss_fcm_synced_sig_v1', sig);
+        } catch (fsErr) {
+          console.warn('[FCM] Firestore token save warning:', fsErr);
+        }
       }
     }
   } catch (err) {

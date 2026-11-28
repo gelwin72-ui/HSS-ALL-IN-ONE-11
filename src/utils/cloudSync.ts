@@ -26,7 +26,12 @@ import {
   testFirestoreConnection,
   handleFirestoreError,
   OperationType,
-  sanitizeSchoolCode as sanitizeSchoolCodeUtil
+  sanitizeSchoolCode as sanitizeSchoolCodeUtil,
+  isFirestoreQuotaError,
+  isFirestoreQuotaLocked,
+  getFirestoreQuotaLockUntil,
+  markFirestoreQuotaExceeded,
+  clearFirestoreQuotaLock
 } from './firebase';
 import {
   SchoolProfile,
@@ -125,6 +130,11 @@ class CloudSyncManager {
   constructor() {
     this.lastSyncedAt = safeGetItem('hss_last_cloud_sync') || undefined;
     this.activeSyncEmail = safeGetItem('hss_active_sync_email') || undefined;
+    this.quotaExhaustedUntil = getFirestoreQuotaLockUntil();
+    if (this.quotaExhaustedUntil > Date.now()) {
+      this.currentStatus = 'quota-exceeded';
+      this.saveState = 'offline';
+    }
 
     try {
       const storedReport = safeGetItem('hss_last_synthesis_report');
@@ -133,8 +143,8 @@ class CloudSyncManager {
       }
     } catch {}
 
-    // Check for pending offline changes from previous session
-    if (safeGetItem('hss_pending_offline_sync') === 'true') {
+    // Check for pending offline changes from previous session (skip if quota locked)
+    if (safeGetItem('hss_pending_offline_sync') === 'true' && !this.isQuotaExhausted()) {
       this.saveState = 'offline';
       setTimeout(() => this.flushPendingOfflineSync(), 1500);
     }
@@ -168,6 +178,22 @@ class CloudSyncManager {
 
     // Multi-tab storage event synchronization
     if (typeof window !== 'undefined') {
+      window.addEventListener('hss:firestore-quota-exceeded', (e: any) => {
+        const until = Number(e?.detail?.until) || getFirestoreQuotaLockUntil();
+        this.quotaExhaustedUntil = Math.max(this.quotaExhaustedUntil, until);
+        if (this.retryTimer) {
+          clearTimeout(this.retryTimer);
+          this.retryTimer = null;
+        }
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        this.retryAttempt = 0;
+        this.setSaveState('offline');
+        this.notify('quota-exceeded');
+      });
+
       window.addEventListener('storage', (e) => {
         if (e.key && e.key.startsWith('hss_') && !this.isApplyingRemoteUpdate) {
           setTimeout(() => {
@@ -191,6 +217,11 @@ class CloudSyncManager {
         }
       });
       window.addEventListener('online', () => {
+        if (this.isQuotaExhausted()) {
+          this.setSaveState('offline');
+          this.notify('quota-exceeded');
+          return;
+        }
         console.log('[CloudSync] Network online restored. Flushing offline sync queue...');
         this.notify('syncing');
         this.flushPendingOfflineSync().catch(() => {});
@@ -278,8 +309,37 @@ class CloudSyncManager {
     return sanitizeSchoolCodeUtil(schoolCode, fallback);
   }
 
+  public isQuotaExhausted(): boolean {
+    const lockUntil = Math.max(this.quotaExhaustedUntil, getFirestoreQuotaLockUntil());
+    this.quotaExhaustedUntil = lockUntil;
+    return lockUntil > Date.now() || isFirestoreQuotaLocked();
+  }
+
+  private handleQuotaErrorIfAny(err: any): boolean {
+    if (!isFirestoreQuotaError(err)) return false;
+    this.quotaExhaustedUntil = markFirestoreQuotaExceeded();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.retryAttempt = 0;
+    this.setSaveState('offline');
+    this.notify('quota-exceeded');
+    return true;
+  }
+
+  public async retryAfterQuotaReset(): Promise<boolean> {
+    this.quotaExhaustedUntil = 0;
+    await clearFirestoreQuotaLock();
+    return await this.pushToCloud();
+  }
+
   public getStatus(): SyncStatus {
-    if (this.quotaExhaustedUntil > Date.now()) {
+    if (this.isQuotaExhausted()) {
       return 'quota-exceeded';
     }
     return this.currentStatus;
@@ -342,6 +402,11 @@ class CloudSyncManager {
   }
 
   public async flushPendingOfflineSync(): Promise<boolean> {
+    if (this.isQuotaExhausted()) {
+      this.setSaveState('offline');
+      this.notify('quota-exceeded');
+      return false;
+    }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       this.setSaveState('offline');
       return false;
@@ -359,18 +424,26 @@ class CloudSyncManager {
   }
 
   private scheduleOfflineRetry() {
+    if (this.isQuotaExhausted()) {
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
+      return;
+    }
     if (this.retryTimer) return;
     const delays = [2000, 5000, 10000, 20000];
     const delay = delays[Math.min(this.retryAttempt, delays.length - 1)];
     this.retryAttempt++;
     this.retryTimer = setTimeout(async () => {
       this.retryTimer = null;
+      if (this.isQuotaExhausted()) return;
       if (typeof navigator !== 'undefined' && navigator.onLine) {
         const ok = await this.pushToCloud();
         if (ok) {
           safeRemoveItem('hss_pending_offline_sync');
           this.retryAttempt = 0;
-        } else {
+        } else if (!this.isQuotaExhausted()) {
           this.scheduleOfflineRetry();
         }
       } else {
@@ -960,6 +1033,12 @@ class CloudSyncManager {
   }
 
   public async pushToCloud(user?: FirebaseUser | null): Promise<boolean> {
+    if (this.isQuotaExhausted()) {
+      this.setSaveState('offline');
+      this.notify('quota-exceeded');
+      return false;
+    }
+
     const currentUser = user || auth?.currentUser;
     let syncEmail = this.getActiveSyncEmail();
 
@@ -1008,6 +1087,16 @@ class CloudSyncManager {
       this.notify('syncing');
 
       const promises: Promise<any>[] = [];
+      let quotaTrippedDuringSync = false;
+      const trackFirestoreWrite = (p: Promise<any>, label: string) =>
+        p.catch(err => {
+          if (this.handleQuotaErrorIfAny(err)) {
+            quotaTrippedDuringSync = true;
+            return;
+          }
+          console.warn(label, err);
+        });
+
       const rawSession = StorageService.getAuthSession();
       const rawSessionSchoolCode =
         rawSession.currentTeacher?.schoolCode ||
@@ -1051,6 +1140,9 @@ class CloudSyncManager {
             }
             await fsSetDoc(userDocRef, userPayload, { merge: true });
           } catch (fsErr) {
+            if (this.handleQuotaErrorIfAny(fsErr)) {
+              return false;
+            }
             console.error('[CloudSync] Firestore users/{uid} write failed:', fsErr);
             throw fsErr;
           }
@@ -1072,241 +1164,7 @@ class CloudSyncManager {
         }
       }
 
-      // 2. Auto-sync current teacher profile ONLY for non-admin teacher sessions whose profile matches currentUser
-      const currentTeacherAcc =
-        activeSession.role !== 'admin'
-          ? (sanitizedSessionTeacher ||
-              bundle.teacherAccounts?.find(
-                t =>
-                  t.uid === currentUser?.uid ||
-                  t.id === currentUser?.uid ||
-                  (syncEmail && (t.email || t.gmail || '').toLowerCase() === syncEmail.toLowerCase())
-              ) ||
-              null)
-          : null;
-      if (currentUser && schoolCode && currentTeacherAcc && currentTeacherAcc.name) {
-        const cleanTId = currentUser.uid;
-        const cleanTEmail = (currentTeacherAcc.email || currentTeacherAcc.gmail || currentUser.email || '').trim().toLowerCase();
-        const rawPhotoUrl = String(currentTeacherAcc.photoUrl || '');
-        const safePhotoUrl = !rawPhotoUrl.startsWith('data:') && rawPhotoUrl.length <= 1450 ? rawPhotoUrl : '';
-        const teacherProfileRecord: Record<string, any> = {
-          id: cleanTId,
-          uid: cleanTId,
-          name: (currentTeacherAcc.name || bundle.teacherInfo.teacherName || 'Teacher').slice(0, 150),
-          email: cleanTEmail.slice(0, 200),
-          gmail: cleanTEmail.slice(0, 200),
-          dob: String(currentTeacherAcc.dob || '').slice(0, 32),
-          dateOfBirth: String(currentTeacherAcc.dob || '').slice(0, 32),
-          phone: String(currentTeacherAcc.phone || bundle.teacherInfo.phone || '').slice(0, 40),
-          schoolName: String(bundle.schoolProfile.schoolName || currentTeacherAcc.schoolName || "St. Sebastian's Higher Secondary School").slice(0, 200),
-          schoolCode,
-          academicYear: String(currentTeacherAcc.academicYear || bundle.teacherInfo.academicYear || '2026-2027').slice(0, 32),
-          subject: String(currentTeacherAcc.subject || currentTeacherAcc.primarySubject || bundle.teacherInfo.designation || 'General').slice(0, 100),
-          primarySubject: String(currentTeacherAcc.primarySubject || currentTeacherAcc.subject || 'General').slice(0, 100),
-          standard: String(currentTeacherAcc.standard || bundle.classInfo.standard || '').slice(0, 80),
-          stream: String(currentTeacherAcc.stream || bundle.classInfo.stream || '').slice(0, 80),
-          section: String(currentTeacherAcc.section || bundle.classInfo.section || '').slice(0, 20),
-          assignedClass: String(currentTeacherAcc.assignedClass || bundle.classInfo.className || '').slice(0, 150),
-          designation: String(currentTeacherAcc.designation || bundle.teacherInfo.designation || 'Class Teacher').slice(0, 120),
-          photoUrl: safePhotoUrl,
-          avatar: String(currentTeacherAcc.avatar || '👨‍🏫').slice(0, 40),
-          status: 'active',
-          updatedAt: nowIso,
-          lastActiveAt: nowIso,
-          recentActivity: String(currentTeacherAcc.recentActivity || `Active in ${bundle.classInfo.className || 'Classroom'}`).slice(0, 500)
-        };
-
-        if (database) {
-          promises.push(set(ref(database, `schools/${schoolCode}/teachers/${cleanTId}`), teacherProfileRecord).catch(() => {}));
-          promises.push(set(ref(database, `teachers/${cleanTId}`), teacherProfileRecord).catch(() => {}));
-        }
-        if (firestore) {
-          const existingTeacherSnap = await fsGetDoc(fsDoc(firestore, `schools/${schoolCode}/teachers/${cleanTId}`)).catch(() => null);
-          const teacherWritePayload = existingTeacherSnap && existingTeacherSnap.exists()
-            ? teacherProfileRecord
-            : { ...teacherProfileRecord, createdAt: currentTeacherAcc.createdAt || nowIso };
-
-          promises.push(
-            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}`), {
-              schoolCode,
-              schoolName: teacherProfileRecord.schoolName,
-              updatedAt: nowIso
-            }, { merge: true }).catch(e => console.warn('Firestore schools root sync note:', e))
-          );
-          promises.push(fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/teachers/${cleanTId}`), teacherWritePayload, { merge: true }).catch(e => console.warn('Firestore school teacher sync note:', e)));
-          promises.push(fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/teacherSignups/${cleanTId}`), teacherWritePayload, { merge: true }).catch(e => console.warn('Firestore school signup sync note:', e)));
-          promises.push(fsSetDoc(fsDoc(firestore, `teachers/${cleanTId}`), teacherWritePayload, { merge: true }).catch(e => console.warn('Firestore root teacher sync note:', e)));
-          promises.push(fsSetDoc(fsDoc(firestore, `teacherSignups/${cleanTId}`), teacherWritePayload, { merge: true }).catch(e => console.warn('Firestore root signup sync note:', e)));
-          if (cleanTEmail) {
-            const emailCredKey = this.sanitizeEmailKey(cleanTEmail);
-            promises.push(fsSetDoc(fsDoc(firestore, `teacher_credentials/${emailCredKey}`), {
-              gmail: cleanTEmail,
-              email: cleanTEmail,
-              dob: teacherProfileRecord.dob || '',
-              dateOfBirth: teacherProfileRecord.dob || '',
-              schoolCode,
-              schoolName: teacherProfileRecord.schoolName,
-              teacherId: cleanTId,
-              uid: cleanTId,
-              name: teacherProfileRecord.name,
-              phone: teacherProfileRecord.phone,
-              subject: teacherProfileRecord.subject,
-              assignedClass: teacherProfileRecord.assignedClass,
-              role: 'teacher',
-              updatedAt: nowIso
-            }, { merge: true }).catch(e => console.warn('Firestore teacher_credentials sync note:', e)));
-          }
-        }
-      }
-
-      // 3. Class synchronization to school roster (classes, students, attendance, exams, marks)
-      if (currentUser && schoolCode && bundle.classesCatalog && bundle.classesCatalog.length > 0) {
-        for (const cls of bundle.classesCatalog) {
-          const scoped = bundle.classData?.[cls.id];
-          const clsStudents = scoped?.students || [];
-          const clsAttendance = scoped?.attendance || [];
-          const clsExams = scoped?.exams || [];
-          const clsMarksMap = scoped?.examMarksMap || {};
-
-          const fsClassDoc: Record<string, any> = {
-            id: cls.id,
-            className: cls.className || 'Class',
-            standard: cls.standard || '',
-            stream: cls.stream || '',
-            section: cls.section || '',
-            academicYear: cls.academicYear || '',
-            classStrength: clsStudents.length,
-            teacherId: cls.teacherId || currentUser.uid,
-            teacherUid: cls.teacherUid || cls.teacherId || currentUser.uid,
-            teacherName: cls.teacherName || bundle.teacherInfo.teacherName || 'Teacher',
-            schoolCode,
-            isTeacherCreated: Boolean(cls.isTeacherCreated ?? true),
-            createdByTeacherId: cls.createdByTeacherId || cls.teacherId || currentUser.uid,
-            createdByTeacherEmail: cls.createdByTeacherEmail || (syncEmail || '').trim().toLowerCase(),
-            attendanceCount: clsAttendance.length,
-            examCount: clsExams.length,
-            createdAt: cls.createdAt || nowIso,
-            updatedAt: nowIso
-          };
-
-          if (database) {
-            const clsRef = ref(database, `schools/${schoolCode}/classes/${cls.id}`);
-            promises.push(set(clsRef, { ...fsClassDoc, students: clsStudents }).catch(() => {}));
-          }
-
-          if (firestore) {
-            const classDocRef = fsDoc(firestore, 'schools', schoolCode, 'classes', cls.id);
-            promises.push(fsSetDoc(classDocRef, fsClassDoc, { merge: true }).catch(e => console.warn('Firestore class sync note:', e)));
-
-            for (const s of clsStudents) {
-              if (s && s.id) {
-                const studentPayload = this.sanitizeStudentPayload(s, cls.id, schoolCode, currentUser.uid);
-                promises.push(
-                  fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/classes/${cls.id}/students/${s.id}`), studentPayload, { merge: true }).catch(e => console.warn('Firestore class student sync note:', e)),
-                  fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/students/${s.id}`), studentPayload, { merge: true }).catch(e => console.warn('Firestore school student sync note:', e))
-                );
-              }
-            }
-
-            for (const att of clsAttendance) {
-              if (att && att.id) {
-                const attPayload = this.sanitizeAttendancePayload(att, cls.id, schoolCode, currentUser.uid);
-                promises.push(
-                  fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/classes/${cls.id}/attendance/${att.id}`), attPayload, { merge: true }).catch(e => console.warn('Firestore attendance sync note:', e))
-                );
-              }
-            }
-
-            for (const ex of clsExams) {
-              if (ex && ex.id) {
-                const examPayload = this.sanitizeExamPayload(ex, cls.id, schoolCode, currentUser.uid);
-                promises.push(
-                  fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/classes/${cls.id}/exams/${ex.id}`), examPayload, { merge: true }).catch(e => console.warn('Firestore exam sync note:', e))
-                );
-              }
-            }
-
-            for (const [exId, markRec] of Object.entries(clsMarksMap)) {
-              if (exId && markRec) {
-                const marksPayload = {
-                  examId: exId,
-                  marks: markRec.marks || {},
-                  updatedAt: markRec.updatedAt || nowIso,
-                  classId: cls.id,
-                  teacherId: currentUser.uid,
-                  teacherUid: currentUser.uid,
-                  schoolCode
-                };
-                promises.push(
-                  fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/classes/${cls.id}/examMarks/${exId}`), marksPayload, { merge: true }).catch(e => console.warn('Firestore examMarks sync note:', e))
-                );
-              }
-            }
-          }
-        }
-      }
-
-      // 4. Sync school root, school profile, timetables, timetable preferences, and reminders to Firestore
-      if (currentUser && schoolCode && firestore) {
-        const sp = bundle.schoolProfile;
-        promises.push(
-          fsSetDoc(fsDoc(firestore, `schools/${schoolCode}`), {
-            schoolCode,
-            schoolName: sp.schoolName || "St. Sebastian's Higher Secondary School",
-            updatedAt: nowIso
-          }, { merge: true }).catch(e => console.warn('Firestore schools root sync note:', e))
-        );
-        const cleanSchoolProfile: Record<string, any> = {
-          schoolName: sp.schoolName || "St. Sebastian's Higher Secondary School",
-          schoolCode,
-          schoolAddress: sp.schoolAddress || '',
-          schoolPhone: sp.schoolPhone || '',
-          schoolEmail: sp.schoolEmail || '',
-          principalName: sp.principalName || '',
-          principalPhone: sp.principalPhone || ''
-        };
-        promises.push(fsSetDoc(fsDoc(firestore, 'schools', schoolCode, 'schoolProfile', 'info'), cleanSchoolProfile, { merge: true }).catch(e => console.warn('Firestore schoolProfile sync note:', e)));
-
-        if (bundle.timetables && bundle.timetables.length > 0) {
-          for (const slot of bundle.timetables) {
-            if (slot && slot.id) {
-              promises.push(
-                fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/timetables/${slot.id}`), this.sanitizeTimetablePayload(slot, schoolCode, currentUser.uid), { merge: true }).catch(e => console.warn('Firestore timetable slot sync note:', e))
-              );
-            }
-          }
-        }
-
-        if (bundle.timetablePrefs && Object.keys(bundle.timetablePrefs).length > 0) {
-          const prefKey = StorageService.getTimetablePrefKey(schoolCode, currentUser.uid);
-          const myPref = bundle.timetablePrefs[prefKey] || Object.values(bundle.timetablePrefs)[0];
-          const prefsDocPayload = {
-            ownerUid: currentUser.uid,
-            schoolCode,
-            teacherId: currentUser.uid,
-            includeSaturday: Boolean(myPref?.includeSaturday),
-            periodTimings: Array.isArray(myPref?.periodTimings) ? myPref.periodTimings.slice(0, 24) : [],
-            prefs: { [prefKey]: myPref || {} },
-            updatedAt: nowIso
-          };
-          promises.push(
-            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/timetablePrefs/${currentUser.uid}`), prefsDocPayload, { merge: true }).catch(e => console.warn('Firestore teacher timetablePrefs sync note:', e)),
-            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/timetablePrefs/config`), prefsDocPayload, { merge: true }).catch(e => console.warn('Firestore timetablePrefs sync note:', e))
-          );
-        }
-
-        if (bundle.reminders && bundle.reminders.length > 0) {
-          for (const rem of bundle.reminders) {
-            if (rem && rem.id) {
-              promises.push(
-                fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/reminders/${rem.id}`), this.sanitizeReminderPayload(rem, schoolCode, currentUser.uid), { merge: true }).catch(e => console.warn('Firestore reminder sync note:', e))
-              );
-            }
-          }
-        }
-      }
-
-      // 5. Save all changes under the same Gmail bundle keyed with ownerUid (no duplicate users/{emailKey} write!)
+      // 2. Save consolidated Gmail bundle in email_accounts/{emailKey} (granular entity mutations are synced directly via save*ToSchool)
       if (currentUser && syncEmail) {
         const emailKey = this.sanitizeEmailKey(syncEmail);
 
@@ -1328,7 +1186,7 @@ class CloudSyncManager {
           );
         }
 
-        if (firestore) {
+        if (firestore && !this.isQuotaExhausted()) {
           const emailDocRef = fsDoc(firestore, 'email_accounts', emailKey);
           const emailPayload: Record<string, any> = {
             ownerUid: currentUser.uid,
@@ -1346,49 +1204,7 @@ class CloudSyncManager {
           if (matchedAdmin) emailPayload.adminAccount = matchedAdmin;
 
           promises.push(
-            fsSetDoc(emailDocRef, emailPayload, { merge: true }).catch(e => console.warn('Firestore email_accounts note:', e))
-          );
-
-          // Keep /gmail/{emailKey} and /schools/{schoolCode}/gmail/{emailKey} continuously updated
-          const authProvider = currentUser.providerData?.some(p => p.providerId === 'google.com')
-            ? 'google'
-            : 'email_password';
-          const dirPayload: Record<string, any> = {
-            uid: currentUser.uid,
-            teacherId: currentUser.uid,
-            gmail: syncEmail,
-            email: syncEmail,
-            role: activeSession.role === 'admin' ? 'admin' : 'teacher',
-            name: (matchedTeacher?.name || matchedAdmin?.adminName || bundle.teacherInfo.teacherName || currentUser.displayName || 'Teacher').slice(0, 150),
-            schoolCode,
-            schoolName: String(bundle.schoolProfile.schoolName || matchedTeacher?.schoolName || matchedAdmin?.schoolName || '').slice(0, 200),
-            loginMethod: authProvider === 'google' ? 'google' : 'email',
-            authProvider,
-            passwordProtected: true,
-            credentialStatus: authProvider === 'google' ? 'Google OAuth Protected' : 'Firebase Auth Protected',
-            lastEntryAt: nowIso,
-            updatedAt: nowIso
-          };
-          const dobVal = matchedTeacher?.dob || matchedAdmin?.dob || '';
-          if (dobVal) {
-            dirPayload.dob = String(dobVal).slice(0, 32);
-            dirPayload.dateOfBirth = String(dobVal).slice(0, 32);
-          }
-          if (matchedTeacher?.phone || bundle.teacherInfo.phone) {
-            dirPayload.phone = String(matchedTeacher?.phone || bundle.teacherInfo.phone).slice(0, 40);
-          }
-          if (matchedTeacher?.subject || matchedTeacher?.primarySubject) {
-            dirPayload.subject = String(matchedTeacher?.subject || matchedTeacher?.primarySubject).slice(0, 100);
-          }
-          if (matchedTeacher?.assignedClass || bundle.classInfo.className) {
-            dirPayload.assignedClass = String(matchedTeacher?.assignedClass || bundle.classInfo.className).slice(0, 150);
-          }
-          if (matchedTeacher?.designation || matchedAdmin?.designation || bundle.teacherInfo.designation) {
-            dirPayload.designation = String(matchedTeacher?.designation || matchedAdmin?.designation || bundle.teacherInfo.designation).slice(0, 100);
-          }
-          promises.push(
-            fsSetDoc(fsDoc(firestore, 'gmail', emailKey), dirPayload, { merge: true }).catch(() => {}),
-            fsSetDoc(fsDoc(firestore, `schools/${schoolCode}/gmail/${emailKey}`), dirPayload, { merge: true }).catch(() => {})
+            trackFirestoreWrite(fsSetDoc(emailDocRef, emailPayload, { merge: true }), 'Firestore email_accounts note:')
           );
         }
       }
@@ -1420,6 +1236,12 @@ class CloudSyncManager {
       const timeoutPromise = new Promise(res => setTimeout(res, 2500));
       await Promise.race([Promise.allSettled(promises), timeoutPromise]);
 
+      if (quotaTrippedDuringSync || this.isQuotaExhausted()) {
+        this.setSaveState('offline');
+        this.notify('quota-exceeded');
+        return false;
+      }
+
       if (this.broadcastChannel) {
         try {
           this.broadcastChannel.postMessage({
@@ -1439,6 +1261,9 @@ class CloudSyncManager {
       this.notify('synced');
       return true;
     } catch (err: any) {
+      if (this.handleQuotaErrorIfAny(err)) {
+        return false;
+      }
       console.error('Sync status error:', err);
       safeSetItem('hss_pending_offline_sync', 'true');
       this.setSaveState('error');
@@ -1614,6 +1439,11 @@ class CloudSyncManager {
   }
 
   public async forceDeepSynthesis(): Promise<{ success: boolean; report: SynthesisReport | null }> {
+    if (this.isQuotaExhausted()) {
+      this.setSaveState('offline');
+      this.notify('quota-exceeded');
+      return { success: false, report: this.lastSynthesisReport };
+    }
     this.notify('syncing');
     try {
       const currentUser = auth?.currentUser;
@@ -1647,10 +1477,16 @@ class CloudSyncManager {
       }
 
       // Push synthesized bundle to cloud immediately
-      await this.pushToCloud();
+      const pushed = await this.pushToCloud();
+      if (!pushed && this.isQuotaExhausted()) {
+        return { success: false, report };
+      }
       this.notify('synced');
       return { success: true, report };
     } catch (err) {
+      if (this.handleQuotaErrorIfAny(err)) {
+        return { success: false, report: null };
+      }
       console.warn('forceDeepSynthesis note:', err);
       this.notify('error', err);
       return { success: false, report: null };
@@ -6676,7 +6512,11 @@ class CloudSyncManager {
     const syncEmail = this.getActiveSyncEmail();
     if (!auth?.currentUser && !syncEmail) return;
     if (this.isApplyingRemoteUpdate) return;
-    if (this.quotaExhaustedUntil > Date.now()) return;
+    if (this.isQuotaExhausted()) {
+      this.setSaveState('offline');
+      this.notify('quota-exceeded');
+      return;
+    }
 
     // Immediately reflect saving state so user has instantaneous feedback
     this.setSaveState('saving');
@@ -6685,8 +6525,8 @@ class CloudSyncManager {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    // 150ms ultra-fast auto-save window for instantaneous response
-    const delay = immediate ? 10 : 150;
+    // Debounce to prevent bursting Firestore daily write quota on rapid edits
+    const delay = immediate ? 450 : 1500;
     this.debounceTimer = setTimeout(() => {
       this.pushToCloud();
     }, delay);

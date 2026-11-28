@@ -686,13 +686,34 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
         {/* Quota Exceeded Notice if applicable */}
         {syncStatus === 'quota-exceeded' && (
-          <div className="p-3.5 rounded-2xl bg-amber-950/40 border border-amber-500/30 text-amber-200 text-xs space-y-1.5 animate-fade-in">
-            <div className="flex items-center gap-2 font-bold text-amber-300">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>Firestore Daily Limit Reached &mdash; Local Offline Database Active</span>
+          <div className="p-3.5 rounded-2xl bg-amber-950/40 border border-amber-500/30 text-amber-200 text-xs space-y-2 animate-fade-in">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 font-bold text-amber-300">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Firestore Daily Write Limit Reached &mdash; Local Database Active</span>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  setIsSyncingAction(true);
+                  const ok = await CloudSync.retryAfterQuotaReset();
+                  setIsSyncingAction(false);
+                  if (ok) {
+                    setSuccessMsg('Cloud synchronization resumed successfully!');
+                    setTimeout(() => setSuccessMsg(null), 4000);
+                  } else {
+                    setErrorMsg('Firestore daily quota is still active. Quota resets automatically the next day; your data remains safely saved locally.');
+                    setTimeout(() => setErrorMsg(null), 5000);
+                  }
+                }}
+                disabled={isSyncingAction}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-bold text-[11px] transition cursor-pointer disabled:opacity-50"
+              >
+                {isSyncingAction ? 'Checking...' : 'Retry Cloud Sync'}
+              </button>
             </div>
             <p className="text-[11px] text-amber-200/90 leading-relaxed">
-              Your records are 100% safe in local storage. Automatic cloud synchronization will resume when daily quotas refresh.
+              Your records are 100% safe in local storage. Firestore free-tier daily write units reset the next day, at which point cloud synchronization will resume automatically.
             </p>
           </div>
         )}

@@ -318,7 +318,7 @@ export const Header: React.FC<HeaderProps> = ({
                     ? 'bg-emerald-950/40 border-emerald-500/50 text-emerald-300 ring-1 ring-emerald-500/30'
                     : saveState === 'saving' || syncStatus === 'syncing' || isManualSyncing
                     ? 'bg-purple-950/40 border-purple-500/50 text-purple-300'
-                    : saveState === 'offline'
+                    : syncStatus === 'quota-exceeded' || saveState === 'offline'
                     ? 'bg-amber-950/40 border-amber-500/50 text-amber-300'
                     : 'bg-[#1A1C23] border-[#2D3139] hover:border-emerald-500/40'
                 }`}
@@ -333,6 +333,11 @@ export const Header: React.FC<HeaderProps> = ({
                   <>
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 animate-in zoom-in-75 duration-200" />
                     <span className="hidden sm:inline text-[11px] font-bold text-emerald-300">✓ Saved to Cloud</span>
+                  </>
+                ) : syncStatus === 'quota-exceeded' ? (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="hidden sm:inline text-[11px] font-semibold text-amber-300">Saved Locally (Daily Quota Full)</span>
                   </>
                 ) : saveState === 'offline' ? (
                   <>

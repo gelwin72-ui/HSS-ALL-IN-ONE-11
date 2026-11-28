@@ -34,19 +34,21 @@ import {
   setLogLevel,
   doc as fsDoc,
   getDoc as fsGetDoc,
-  setDoc as fsSetDoc,
-  updateDoc as fsUpdateDoc,
-  deleteDoc as fsDeleteDoc,
+  setDoc as rawFsSetDoc,
+  updateDoc as rawFsUpdateDoc,
+  deleteDoc as rawFsDeleteDoc,
   collection as fsCollection,
   query as fsQuery,
   where as fsWhere,
   getDocs as fsGetDocs,
-  addDoc as fsAddDoc,
+  addDoc as rawFsAddDoc,
   onSnapshot as fsOnSnapshot,
   orderBy as fsOrderBy,
   serverTimestamp as fsServerTimestamp,
   getDocFromServer as fsGetDocFromServer,
-  writeBatch as fsWriteBatch,
+  writeBatch as rawFsWriteBatch,
+  disableNetwork as rawFsDisableNetwork,
+  enableNetwork as rawFsEnableNetwork,
   Firestore
 } from 'firebase/firestore';
 import {
@@ -59,6 +61,7 @@ import {
   FirebaseStorage
 } from 'firebase/storage';
 import firebaseConfigJson from '../../firebase-applet-config.json';
+import { safeGetItem, safeSetItem, safeRemoveItem } from './safeStorage';
 
 // Load authoritative configuration from firebase-applet-config.json with env fallback
 const env = (typeof import.meta !== 'undefined' && (import.meta as any).env) ? (import.meta as any).env : {};
@@ -173,32 +176,212 @@ try {
 }
 export const storage: FirebaseStorage | null = storageInstance;
 
+const QUOTA_LOCK_KEY = 'hss_firestore_quota_locked_until';
+const QUOTA_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour cooldown before re-probing writes
+let inMemoryQuotaLockUntil = 0;
+let networkDisabledForQuota = false;
+const activeQuotaRejectors = new Set<(err: Error) => void>();
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof error === 'object' && error !== null ? String((error as any).code || '').toLowerCase() : '';
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('free daily write units') ||
+    msg.includes('free daily read units')
+  );
+}
+
+export function getFirestoreQuotaLockUntil(): number {
+  let persisted = 0;
+  try {
+    const raw = safeGetItem(QUOTA_LOCK_KEY);
+    if (raw) persisted = Number(raw) || 0;
+  } catch {}
+  return Math.max(inMemoryQuotaLockUntil, persisted);
+}
+
+export function isFirestoreQuotaLocked(): boolean {
+  return getFirestoreQuotaLockUntil() > Date.now();
+}
+
+function createQuotaCooldownError(detail?: string): Error & { code: string } {
+  const err = new Error(detail || 'Firestore daily quota limit exceeded. Changes are safely saved locally.') as Error & { code: string };
+  err.code = 'resource-exhausted';
+  err.name = 'FirestoreQuotaExceededError';
+  return err;
+}
+
+export function markFirestoreQuotaExceeded(durationMs: number = QUOTA_COOLDOWN_MS): number {
+  const until = Date.now() + durationMs;
+  inMemoryQuotaLockUntil = Math.max(inMemoryQuotaLockUntil, until);
+  safeSetItem(QUOTA_LOCK_KEY, String(inMemoryQuotaLockUntil));
+
+  // Immediately pause Firestore network writes so the SDK stops backoff-retrying pending mutations
+  if (firestoreInstance && !networkDisabledForQuota) {
+    networkDisabledForQuota = true;
+    rawFsDisableNetwork(firestoreInstance).catch(() => {});
+  }
+
+  // Immediately reject any awaiting write promises so callers don't hang in SDK backoff
+  if (activeQuotaRejectors.size > 0) {
+    const qErr = createQuotaCooldownError();
+    Array.from(activeQuotaRejectors).forEach(rejectFn => {
+      try {
+        rejectFn(qErr);
+      } catch {}
+    });
+    activeQuotaRejectors.clear();
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('hss:firestore-quota-exceeded', { detail: { until: inMemoryQuotaLockUntil } }));
+    } catch {}
+  }
+  return inMemoryQuotaLockUntil;
+}
+
+export async function clearFirestoreQuotaLock(): Promise<void> {
+  inMemoryQuotaLockUntil = 0;
+  safeRemoveItem(QUOTA_LOCK_KEY);
+  if (firestoreInstance && networkDisabledForQuota) {
+    networkDisabledForQuota = false;
+    try {
+      await rawFsEnableNetwork(firestoreInstance);
+    } catch {}
+  }
+}
+
+// If quota lock is already active at startup, keep Firestore network disabled immediately
+if (typeof window !== 'undefined' && firestoreInstance && isFirestoreQuotaLocked()) {
+  networkDisabledForQuota = true;
+  rawFsDisableNetwork(firestoreInstance).catch(() => {});
+}
+
+// Observe Firestore SDK internal console.error logs for [code=resource-exhausted] so we trip the circuit breaker on the very first backoff
+if (typeof window !== 'undefined' && !(window as any).__hssFirestoreQuotaConsoleHooked) {
+  (window as any).__hssFirestoreQuotaConsoleHooked = true;
+  const origConsoleError = console.error.bind(console);
+  let lastQuotaWarnAt = 0;
+  console.error = (...args: any[]) => {
+    try {
+      const joined = args.map(a => (typeof a === 'string' ? a : a?.message || '')).join(' ').toLowerCase();
+      const isFirestoreLog = joined.includes('@firebase/firestore') || joined.includes('firestore');
+      if (isFirestoreLog && (joined.includes('resource-exhausted') || joined.includes('quota limit exceeded'))) {
+        markFirestoreQuotaExceeded();
+        const now = Date.now();
+        if (now - lastQuotaWarnAt > 5000) {
+          lastQuotaWarnAt = now;
+          console.warn('[Firestore Quota] Daily free-tier write limit reached. Switched safely to Local + RTDB mode until quota resets.');
+        }
+        return;
+      }
+      if (isFirestoreLog && joined.includes('using maximum backoff delay') && isFirestoreQuotaLocked()) {
+        return;
+      }
+    } catch {}
+    return origConsoleError(...args);
+  };
+}
+
+async function runFirestoreMutationWithQuotaGuard<T>(op: () => Promise<T>): Promise<T> {
+  if (isFirestoreQuotaLocked()) {
+    throw createQuotaCooldownError();
+  }
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const quotaReject = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        activeQuotaRejectors.delete(quotaReject);
+        reject(err);
+      }
+    };
+    activeQuotaRejectors.add(quotaReject);
+    op().then(
+      res => {
+        if (!settled) {
+          settled = true;
+          activeQuotaRejectors.delete(quotaReject);
+          resolve(res);
+        }
+      },
+      err => {
+        if (isFirestoreQuotaError(err)) {
+          markFirestoreQuotaExceeded();
+        }
+        if (!settled) {
+          settled = true;
+          activeQuotaRejectors.delete(quotaReject);
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export async function fsSetDoc(reference: any, data: any, options?: any): Promise<void> {
+  return await runFirestoreMutationWithQuotaGuard(() =>
+    options !== undefined ? rawFsSetDoc(reference, data, options) : rawFsSetDoc(reference, data)
+  );
+}
+
+export async function fsUpdateDoc(reference: any, data: any, ...moreArgs: any[]): Promise<void> {
+  return await runFirestoreMutationWithQuotaGuard(() =>
+    (rawFsUpdateDoc as any)(reference, data, ...moreArgs)
+  );
+}
+
+export async function fsDeleteDoc(reference: any): Promise<void> {
+  return await runFirestoreMutationWithQuotaGuard(() => rawFsDeleteDoc(reference));
+}
+
+export async function fsAddDoc(reference: any, data: any): Promise<any> {
+  return await runFirestoreMutationWithQuotaGuard(() => rawFsAddDoc(reference, data));
+}
+
+export function fsWriteBatch(dbInstance: Firestore) {
+  const batch = rawFsWriteBatch(dbInstance);
+  const origCommit = batch.commit.bind(batch);
+  batch.commit = async () => {
+    return await runFirestoreMutationWithQuotaGuard(() => origCommit());
+  };
+  return batch;
+}
+
 // Direct Firestore Native Exports
 export {
   fsDoc,
   fsGetDoc,
-  fsSetDoc,
-  fsUpdateDoc,
-  fsDeleteDoc,
   fsCollection,
   fsQuery,
   fsWhere,
   fsGetDocs,
-  fsAddDoc,
   fsOnSnapshot,
   fsOrderBy,
   fsServerTimestamp,
   fsGetDocFromServer,
-  fsWriteBatch,
   rtdbQuery
 };
 
 export async function testFirestoreConnection(): Promise<{ connected: boolean; error?: string }> {
   if (!firestore) return { connected: false, error: 'Firestore not initialized' };
+  if (isFirestoreQuotaLocked()) {
+    return { connected: false, error: 'Firestore quota cooldown active' };
+  }
   try {
     await fsGetDocFromServer(fsDoc(firestore, 'test', 'connection'));
     return { connected: true };
   } catch (error: any) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return { connected: false, error: error.message };
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration. Firestore client is offline.');
       return { connected: false, error: error.message };
@@ -212,7 +395,7 @@ export async function testConnection(): Promise<void> {
 }
 
 // Run startup connectivity probe in browser
-if (typeof window !== 'undefined' && firestore) {
+if (typeof window !== 'undefined' && firestore && !isFirestoreQuotaLocked()) {
   testConnection().catch(() => {});
 }
 
@@ -358,6 +541,13 @@ export interface FirestoreErrorInfo {
 export type DatabaseErrorInfo = FirestoreErrorInfo;
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  if (isFirestoreQuotaError(error)) {
+    markFirestoreQuotaExceeded();
+    const quotaMsg = 'Firestore daily quota exceeded (resource-exhausted). Local storage & offline sync remain active.';
+    console.warn(`[Firestore Quota] ${operationType} skipped for ${path || 'unknown'}: ${quotaMsg}`);
+    const qErr = createQuotaCooldownError(quotaMsg);
+    throw qErr;
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {

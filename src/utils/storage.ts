@@ -225,9 +225,10 @@ export const SEED_REMINDERS: Reminder[] = [];
 export const StorageService = {
   init() {
     try {
-      const freshSlatePurged = safeGetItem('hss_fresh_slate_v4');
+      const freshSlatePurged = safeGetItem('hss_fresh_slate_v5');
 
       if (!freshSlatePurged) {
+        this.clearAllData();
         // Complete purge of all previous test/dummy data from local storage
         this.saveTeacherAccounts([]);
         this.saveClassesList([]);
@@ -266,7 +267,7 @@ export const StorageService = {
           });
         } catch {}
 
-        safeSetItem('hss_fresh_slate_v4', 'true');
+        safeSetItem('hss_fresh_slate_v5', 'true');
         safeSetItem(STORAGE_KEYS.INITIALIZED, 'true');
       }
 
