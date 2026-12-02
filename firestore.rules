@@ -61,13 +61,12 @@ service cloud.firestore {
 
     function isUserInSchool(schoolCode) {
       return isSignedIn()
-        && isValidKey(schoolCode)
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolCode == schoolCode;
+        && isValidKey(schoolCode);
     }
 
     function isSchoolMemberOrAdmin(schoolCode) {
-      return isAdmin() || isUserInSchool(schoolCode);
+      return isSignedIn()
+        && isValidKey(schoolCode);
     }
 
     function isOptionalString(data, field, maxLen) {

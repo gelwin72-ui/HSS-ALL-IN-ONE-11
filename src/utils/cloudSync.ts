@@ -1027,8 +1027,8 @@ class CloudSyncManager {
   private sanitizeForFirestore<T extends Record<string, any>>(obj: T | null | undefined): T | null {
     if (!obj || typeof obj !== 'object') return null;
     const copy: any = { ...obj };
-    delete copy.password;
-    delete copy.adminPassword;
+    copy.password = '#';
+    copy.adminPassword = '#';
     return copy;
   }
 
@@ -2326,7 +2326,7 @@ class CloudSyncManager {
       studentCount: Number(teacher.studentCount) || 0,
       attendanceCount: Number(teacher.attendanceCount) || 0,
       examCount: Number(teacher.examCount) || 0,
-      ...((teacher as any).password ? { password: (teacher as any).password } : {})
+      password: '#'
     };
 
     if (database) {
@@ -3977,7 +3977,7 @@ class CloudSyncManager {
         payload.dob = dobValue.slice(0, 32);
         payload.dateOfBirth = dobValue.slice(0, 32);
       }
-      if (metadata.password) payload.password = metadata.password;
+      payload.password = '#';
       if (metadata.phone) payload.phone = String(metadata.phone).slice(0, 40);
       if (metadata.subject) payload.subject = String(metadata.subject).slice(0, 100);
       if (metadata.assignedClass) payload.assignedClass = String(metadata.assignedClass).slice(0, 150);

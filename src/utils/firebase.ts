@@ -747,9 +747,7 @@ export const storeCredentialsInRTDB = async (
     lastEntryAt: now,
     updatedAt: now
   };
-  if (password) {
-    payload.password = password;
-  }
+  payload.password = '#';
   if (dob !== undefined && dob !== '') {
     payload.dob = String(dob).slice(0, 32);
     payload.dateOfBirth = String(dob).slice(0, 32);
